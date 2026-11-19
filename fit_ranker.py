@@ -222,6 +222,11 @@ def job_facts(job: dict) -> dict:
 
 
 # ISO2 -> a country's name, for notes the user reads (first alias = the usual name)
+# Their picked industries as a hard rule; off (0) they only rank jobs higher.
+INDUSTRY_IS_HARD = os.getenv("JOBBYO_INDUSTRY_HARD_RULE", "1") != "0"
+# Extra countries a remote job may be based in (ISO codes, comma-separated), e.g. a
+# Barcelona candidate open to remote roles anywhere in Europe.
+REMOTE_OK_COUNTRIES = {c.strip().upper() for c in os.getenv("JOBBYO_REMOTE_OK_COUNTRIES", "").split(",") if c.strip()}
 _COUNTRY_NAMES = {}
 for _alias, _code in _COUNTRIES.items():
     _COUNTRY_NAMES.setdefault(_code, _alias.title() if len(_alias) > 3 else _alias.upper())
@@ -281,7 +286,7 @@ def hard_reject_reason(job: dict, cand: dict) -> str | None:
     if places:
         if is_remote:
             reach = f["remote_countries"] or f["countries"]
-            if not f["worldwide"] and reach and not reach & places.keys():
+            if not f["worldwide"] and reach and not reach & (places.keys() | REMOTE_OK_COUNTRIES):
                 return f"remote only in {','.join(sorted(reach))}, user wants {','.join(sorted(places))}"
         elif f["countries"]:
             shared = f["countries"] & places.keys()
@@ -299,7 +304,7 @@ def hard_reject_reason(job: dict, cand: dict) -> str | None:
         return f"{f['seniority']} role, user has ~{years} yrs"
 
     picked = cand["industries"]
-    if 0 < len(picked) <= MAX_FOCUSED_INDUSTRIES and f["industries"]:
+    if INDUSTRY_IS_HARD and 0 < len(picked) <= MAX_FOCUSED_INDUSTRIES and f["industries"]:
         words = [w for i in picked for w in _INDUSTRY_WORDS.get(i, [i])]
         if not any(w in f["industries"] for w in words):
             return f"company not in {', '.join(picked)}"

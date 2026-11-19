@@ -2153,6 +2153,17 @@ class SearchRunRequest(BaseModel):
     model: Optional[str] = None    # one of SEARCH_MODELS; default = saved setting
     profile: Optional[str] = None  # quality | balanced | volume; default = saved setting
     count: Optional[int] = None    # one user: find this many more jobs today (default: up to the daily target)
+    # Hiring Cafe only (no Jobo, no crawler pool, no AI web search), capped at hc_budget USD.
+    hc_only: bool = False
+    hc_budget: Optional[float] = None  # USD cap for Hiring Cafe this run (also works without hc_only)
+    only_short: bool = False           # everyone: only users short of the daily target today
+    # A one-off rescue for hard cases (this run only; their settings stay as they are)
+    broader_titles: list[str] = []     # searched first, on top of their own titles
+    hc_boost: bool = False             # always call Hiring Cafe, with more titles and results
+    hc_location: Optional[str] = None  # e.g. "Spain": Hiring Cafe searches that country
+    remote_ok_countries: list[str] = []  # ISO codes a remote job may be based in (e.g. EU for a BCN candidate)
+    industries_rank_only: bool = False   # their industries rank jobs instead of ruling them out
+    review_note: Optional[str] = None    # extra guidance for the AI review, e.g. "Spanish-speaking roles are fine"
 
 
 @app.get("/admin/search/settings")
@@ -2194,7 +2205,20 @@ async def admin_search_run(req: SearchRunRequest, background_tasks: BackgroundTa
     if req.count and req.scope != "all":
         env["JOBBYO_FIND_JOBS"] = str(max(1, min(int(req.count), 20)))
         used += f" · {env['JOBBYO_FIND_JOBS']} more job(s)"
+    extra, notes = _run_extras(req)
+    env.update(extra)
+    if notes:
+        used += " · " + " · ".join(notes)
     if req.scope == "all":
+        if req.only_short:
+            day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            daily = await admin_search_daily(day)
+            emails = [u["email"] for u in daily["users"] if u["missing"] > 0 and u["email"] and not u.get("automation_paused")]
+            if not emails:
+                return {"accepted": False, "message": "Everyone already has their jobs today."}
+            tag = "hc" if req.hc_only else "fill"
+            background_tasks.add_task(_single_run, "send_jobbyo.py", ["--emails", ",".join(emails)], f"run:{tag}:{len(emails)}", env)
+            return {"accepted": True, "message": f"Search started for {len(emails)} user(s) short today ({used}).", "emails": emails}
         if _state.full_run_active:
             raise HTTPException(status_code=409, detail="A full run is already active.")
         background_tasks.add_task(_full_run, "send_jobbyo.py", [], "run:all", env)
@@ -2204,6 +2228,69 @@ async def admin_search_run(req: SearchRunRequest, background_tasks: BackgroundTa
     args, label = (["--uid", req.uid], f"run:user:{req.uid}") if req.uid else (["--email", req.email], f"run:user:{req.email}")
     background_tasks.add_task(_single_run, "send_jobbyo.py", args, label, env)
     return {"accepted": True, "message": f"Search started for {req.uid or req.email} ({used})."}
+
+
+_COUNTRY_CODE = re.compile(r"^[A-Z]{2}$")
+
+
+def _run_extras(req: SearchRunRequest) -> tuple[dict, list[str]]:
+    """Env for the run's one-off options, plus a short note of what's on."""
+    env, notes = {}, []
+    if req.hc_budget is not None:
+        if not 0 < req.hc_budget <= 50:
+            raise HTTPException(status_code=422, detail="Hiring Cafe budget must be between $0 and $50.")
+        env["JOBBYO_HC_BUDGET_USD"] = f"{req.hc_budget:.2f}"
+        notes.append(f"HC budget ${req.hc_budget:.2f}")
+    if req.hc_only:
+        if req.hc_budget is None:
+            raise HTTPException(status_code=422, detail="A Hiring Cafe-only run needs a budget.")
+        env.update({"JOBBYO_HC_ONLY": "1", "JOBO_API_KEY": "", "JOBBYO_ENABLE_JFE_PREFETCH": "0",
+                    "JOBBYO_OPENAI_MAX_BATCHES_PER_USER": "0", "JOBBYO_HC_SKIP_POOL_FACTOR": "100000"})
+        env.setdefault("JOBBYO_HC_MAX_ITEMS", "50")
+        notes.append("Hiring Cafe only")
+    if req.hc_boost:
+        env.update({"JOBBYO_HC_SKIP_POOL_FACTOR": "100000", "JOBBYO_HC_MAX_ITEMS": "160", "JOBBYO_HC_TITLES_PER_RUN": "8"})
+        notes.append("more Hiring Cafe")
+    titles = [t.strip().replace("|", " ") for t in req.broader_titles if t.strip()][:15]
+    if titles:
+        env["JOBBYO_BROADER_TITLES"] = "|".join(titles)
+        notes.append(f"{len(titles)} extra title(s)")
+    if req.hc_location and req.hc_location.strip():
+        env["JOBBYO_HC_LOCATION"] = req.hc_location.strip()[:80]
+        notes.append(f"HC in {env['JOBBYO_HC_LOCATION']}")
+    codes = sorted({c.strip().upper() for c in req.remote_ok_countries if _COUNTRY_CODE.match(c.strip().upper())})
+    if codes:
+        env["JOBBYO_REMOTE_OK_COUNTRIES"] = ",".join(codes)
+        notes.append(f"remote OK in {len(codes)} countries")
+    if req.industries_rank_only:
+        env["JOBBYO_INDUSTRY_HARD_RULE"] = "0"
+        notes.append("industries only rank")
+    if req.review_note and req.review_note.strip():
+        env["JOBBYO_REVIEW_NOTE"] = "\n\nFrom the team, for this search: " + req.review_note.strip()[:1500]
+        notes.append("team note")
+    return env, notes
+
+
+@app.get("/admin/search/hc-usage")
+async def admin_search_hc_usage():
+    """Apify (Hiring Cafe) spend this billing month, straight from Apify."""
+    token = os.getenv("JOBBYO_APIFY_TOKEN", "") or os.getenv("APIFY_API_TOKEN", "")
+    if not token:
+        raise HTTPException(status_code=503, detail="No Apify key on the server.")
+
+    def get():
+        r = requests.get("https://api.apify.com/v2/users/me/usage/monthly", params={"token": token}, timeout=20)
+        r.raise_for_status()
+        return r.json().get("data") or {}
+
+    try:
+        data = await asyncio.to_thread(get)
+    except Exception:
+        raise HTTPException(status_code=502, detail="Apify didn't answer.")
+    cycle = data.get("usageCycle") or {}
+    return {"month_usd": round(float(data.get("totalUsageCreditsUsdAfterVolumeDiscount") or 0), 2),
+            "cycle_start": cycle.get("startAt"), "cycle_end": cycle.get("endAt"),
+            "cost_per_result": 0.00125}
 
 
 JOBO_MONTHLY_USD = float(os.getenv("JOBBYO_JOBO_MONTHLY_USD", "99"))
@@ -2318,6 +2405,174 @@ async def admin_search_users():
         out.sort(key=lambda u: (not u["paid"], (u["name"] or u["email"] or u["uid"]).lower()))
         return out
     return {"users": await asyncio.to_thread(build)}
+
+
+class DoctorScan(BaseModel):
+    budget: float = 0.6
+
+
+def _diagnosis(uid: str, days: int = 7) -> dict:
+    """What happened to this user's searches lately: one funnel across the
+    run logs of the last `days`, plus why the AI review turned jobs down."""
+    since = datetime.now(timezone.utc).timestamp() - days * 86400
+    needle = uid.encode()
+    funnel = Counter()
+    sources = Counter()
+    review = Counter()
+    review_samples = []
+    runs = 0
+    files = sorted((p for p in RUN_LOG_DIR.glob("job_run_*.json") if p.stat().st_mtime >= since),
+                   key=lambda p: p.stat().st_mtime, reverse=True)[:600]
+    for path in files:
+        try:
+            raw = path.read_bytes()
+            if needle not in raw:
+                continue
+            data = json.loads(raw)
+        except (OSError, ValueError):
+            continue
+        for r in data if isinstance(data, list) else [data]:
+            if (r or {}).get("uid") != uid:
+                continue
+            runs += 1
+            rm = r.get("round_metrics") or {}
+            for src, f in (rm.get("source_funnel") or {}).items():
+                sources[src] += int(f.get("sourced") or 0)
+            funnel["found"] += sum(int((rm.get(k) or 0)) for k in ("hc_raw_results", "jobo_raw_results", "jfe_raw_results", "openai_jobs_returned"))
+            funnel["cut_by_rules"] += int(rm.get("fit_rejected") or 0)
+            funnel["reviewed"] += int(rm.get("ai_reviewed_count") or 0)
+            funnel["review_rejected"] += int(rm.get("review_rejected_count") or 0)
+            funnel["added"] += len(r.get("jobs_added") or [])
+            funnel["cost"] += float(rm.get("estimated_cost_usd") or 0)
+            for j in r.get("jobs_rejected_by_review") or []:
+                flags = j.get("risk_flags") or []
+                if isinstance(flags, str):
+                    flags = re.findall(r"'([^']+)'", flags)
+                for fl in flags[:3]:
+                    review[str(fl).lower()] += 1
+                if len(review_samples) < 8 and j.get("review_reason"):
+                    review_samples.append({"title": j.get("title"), "company": j.get("company"),
+                                           "reason": j.get("review_reason"), "job_url": j.get("job_url")})
+    funnel["cost"] = round(funnel["cost"], 2)
+    return {"days": days, "runs": runs, "funnel": dict(funnel), "sources": dict(sources),
+            "review_flags": [{"flag": k, "jobs": v} for k, v in review.most_common(8)],
+            "review_samples": review_samples}
+
+
+@app.get("/admin/search/users/{uid}/doctor")
+async def admin_search_doctor(uid: str):
+    """The Search doctor: recent funnel + the last market scan (if any)."""
+    uid = _safe_uid(uid)
+    if not uid:
+        raise HTTPException(status_code=422, detail="Bad user id.")
+    diagnosis = await asyncio.to_thread(_diagnosis, uid)
+    path = RUN_LOG_DIR / "market_scans" / f"{uid}.json"
+    scan = None
+    if path.exists():
+        try:
+            scan = json.loads(path.read_text())
+        except ValueError:
+            scan = None
+    label = f"scan:user:{uid}"
+    live = [r for r in _LIVE_RUNS.values() if r["label"] == label and not r["finished_at"]]
+    progress = list(live[-1]["lines"])[-6:] if live else []
+    return {"diagnosis": diagnosis, "scan": scan, "scanning": bool(live), "progress": progress}
+
+
+@app.post("/admin/search/users/{uid}/doctor/scan", status_code=202)
+async def admin_search_doctor_scan(uid: str, req: DoctorScan, background_tasks: BackgroundTasks):
+    """Map this user's market with one broad Hiring Cafe scan (nothing saved to them)."""
+    uid = _safe_uid(uid)
+    if not uid:
+        raise HTTPException(status_code=422, detail="Bad user id.")
+    if not 0.1 <= req.budget <= 3:
+        raise HTTPException(status_code=422, detail="Scan budget must be between $0.10 and $3.")
+    background_tasks.add_task(_single_run, "market_scan.py", ["--uid", uid, "--budget", f"{req.budget:.2f}"], f"scan:user:{uid}", {})
+    return {"accepted": True, "message": f"Scanning the market (max ${req.budget:.2f}). Takes 2-5 minutes."}
+
+
+class PreviewRequest(BaseModel):
+    prefs: dict = {}                 # merged into their jobPreferences for this test only
+    options: dict = {}               # the run options (broader_titles, industries_rank_only, ...)
+    count: int = 6                   # jobs to look for
+    use_saved_overrides: bool = True
+
+
+PREVIEW_DIR = RUN_LOG_DIR / "previews"
+# One test search at a time, so they never crowd out daily runs or first searches.
+_PREVIEW_LOCK = asyncio.Lock()
+
+
+async def _run_preview(pid: str, uid: str, env: dict):
+    async with _PREVIEW_LOCK:
+        status = PREVIEW_DIR / f"{pid}.status"
+        status.write_text("running")
+        code = await _run_subprocess([PYTHON, "send_jobbyo.py", "--uid", uid, "--assume-paid"], f"preview:user:{uid}", env=env)
+        status.write_text("done" if code == 0 else f"failed:{code}")
+
+
+@app.post("/admin/search/users/{uid}/preview", status_code=202)
+async def admin_search_preview(uid: str, req: PreviewRequest, background_tasks: BackgroundTasks):
+    """A test search that saves nothing: what it would add, and what it turned down and why."""
+    uid = _safe_uid(uid)
+    if not uid:
+        raise HTTPException(status_code=422, detail="Bad user id.")
+    opts = SearchRunRequest(scope="user", uid=uid, **{k: v for k, v in (req.options or {}).items()
+                                                       if k in {"broader_titles", "hc_boost", "hc_location", "remote_ok_countries",
+                                                                "industries_rank_only", "review_note", "hc_budget"}})
+    env = _search_env(None, None)
+    extra, notes = _run_extras(opts)
+    env.update(extra)
+    PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
+    pid = f"{uid}-{uuid.uuid4().hex[:8]}"
+    env.update({"JOBBYO_DRY_RUN": "1", "JOBBYO_DRY_RUN_FILE": str(PREVIEW_DIR / f"{pid}.dry.json"),
+                "JOBBYO_PREVIEW_OUT": str(PREVIEW_DIR / f"{pid}.json"),
+                "JOBBYO_FIND_JOBS": str(max(1, min(int(req.count or 6), 15)))})
+    if req.prefs:
+        env["JOBBYO_PREFS_OVERRIDE"] = json.dumps(req.prefs)[:8000]
+    (PREVIEW_DIR / f"{pid}.status").write_text("queued")
+    background_tasks.add_task(_run_preview, pid, uid, env)
+    return {"accepted": True, "preview_id": pid, "notes": notes, "queued_behind": 1 if _PREVIEW_LOCK.locked() else 0}
+
+
+@app.get("/admin/search/previews/{pid}")
+async def admin_search_preview_result(pid: str):
+    pid = re.sub(r"[^A-Za-z0-9_-]", "", pid)
+    status_file = PREVIEW_DIR / f"{pid}.status"
+    if not status_file.exists():
+        raise HTTPException(status_code=404, detail="No such preview.")
+    status = status_file.read_text().strip()
+    out = PREVIEW_DIR / f"{pid}.json"
+    result = json.loads(out.read_text()) if out.exists() else None
+    return {"status": status, "result": result}
+
+
+OVERRIDE_FIELDS = {"industries_rank_only", "remote_ok_countries", "extra_titles", "review_note"}
+
+
+@app.get("/admin/search/users/{uid}/overrides")
+async def admin_search_overrides(uid: str):
+    uid = _safe_uid(uid)
+    path = RUN_LOG_DIR / "search_overrides" / f"{uid}.json"
+    return {"overrides": json.loads(path.read_text()) if path.exists() else {}}
+
+
+@app.put("/admin/search/users/{uid}/overrides")
+async def admin_search_overrides_save(uid: str, body: dict):
+    """Search settings kept for every run of this user (agreed with them)."""
+    uid = _safe_uid(uid)
+    if not uid:
+        raise HTTPException(status_code=422, detail="Bad user id.")
+    path = RUN_LOG_DIR / "search_overrides" / f"{uid}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    current = json.loads(path.read_text()) if path.exists() else {}
+    for k, v in (body or {}).items():
+        if k in OVERRIDE_FIELDS:
+            current[k] = v
+    current["updated_at"] = datetime.now(timezone.utc).isoformat()
+    current["updated_by"] = str((body or {}).get("who") or "admin")[:60]
+    path.write_text(json.dumps(current, indent=2))
+    return {"overrides": current}
 
 
 @app.get("/admin/search/users/{uid}/docs")

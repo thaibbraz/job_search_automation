@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from urllib.parse import quote
 import os
 import re
 import sys
@@ -458,6 +459,15 @@ _HC_DISCOVERY_ITEMS = []
 # surfaced by send_source_health_alert() so a dead key shows up in Slack
 # instead of HC silently returning nothing for a week.
 _HC_LAST_ERROR = ""
+# A Hiring Cafe spending cap for one run (USD, 0 = no cap): once it's spent,
+# no more HC calls, and an HC-only run stops there.
+HC_BUDGET_USD = float(os.getenv("JOBBYO_HC_BUDGET_USD", "0") or 0)
+HC_ONLY = os.getenv("JOBBYO_HC_ONLY", "") == "1"
+_HC_SPENT_USD = 0.0
+
+
+def hc_budget_left():
+    return None if HC_BUDGET_USD <= 0 else HC_BUDGET_USD - _HC_SPENT_USD
 # uid -> learned-feedback block for the AI review prompt (feedback_learning.py)
 _LEARNED_REVIEW_CONTEXT = {}
 
@@ -1929,7 +1939,94 @@ def get_paid_users():
     return api_get(paid_users_url()) or []
 
 
+# A test search with changed settings (JOBBYO_PREFS_OVERRIDE, JSON merged into
+# their jobPreferences): nothing is saved, the run just reads them this way.
+PREFS_OVERRIDE = {}
+try:
+    PREFS_OVERRIDE = json.loads(os.getenv("JOBBYO_PREFS_OVERRIDE", "") or "{}")
+except ValueError:
+    print("JOBBYO_PREFS_OVERRIDE is not valid JSON - ignored")
+
+
+def _with_prefs_override(automation):
+    if not PREFS_OVERRIDE or not isinstance(automation, dict):
+        return automation
+    settings = automation.setdefault("settings", {})
+    prefs = dict(settings.get("jobPreferences") or {})
+    for key, value in PREFS_OVERRIDE.items():
+        if isinstance(value, dict) and isinstance(prefs.get(key), dict):
+            prefs[key] = {**prefs[key], **value}
+        else:
+            prefs[key] = value
+    settings["jobPreferences"] = prefs
+    automation.pop("jobPreferences", None)
+    return automation
+
+
+# Per-user search settings the team or the WhatsApp agent agreed with the user
+# (run_logs/search_overrides/<uid>.json): applied to every run for them.
+OVERRIDES_DIR = Path(__file__).parent / "run_logs" / "search_overrides"
+_BASE_ENV = {k: os.getenv(k, "") for k in ("JOBBYO_BROADER_TITLES", "JOBBYO_REVIEW_NOTE")}
+_BASE_FIT = None
+
+
+def load_user_overrides(uid):
+    try:
+        return json.loads((OVERRIDES_DIR / f"{uid}.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def apply_user_overrides(uid):
+    """Their saved overrides on top of this run's own settings (env)."""
+    global _BASE_FIT
+    if _BASE_FIT is None:
+        _BASE_FIT = (fit_ranker.INDUSTRY_IS_HARD, set(fit_ranker.REMOTE_OK_COUNTRIES))
+    o = load_user_overrides(uid) if uid else {}
+    fit_ranker.INDUSTRY_IS_HARD = _BASE_FIT[0] and not o.get("industries_rank_only")
+    fit_ranker.REMOTE_OK_COUNTRIES = _BASE_FIT[1] | {str(c).upper() for c in o.get("remote_ok_countries") or []}
+    titles = [t for t in (o.get("extra_titles") or []) if str(t).strip()]
+    os.environ["JOBBYO_BROADER_TITLES"] = "|".join(filter(None, [_BASE_ENV["JOBBYO_BROADER_TITLES"], *titles]))
+    note = (o.get("review_note") or "").strip()
+    os.environ["JOBBYO_REVIEW_NOTE"] = _BASE_ENV["JOBBYO_REVIEW_NOTE"] + (f"\n\nAgreed with the user: {note}" if note else "")
+    if o:
+        print(f"Saved search overrides for {uid}: {json.dumps(o)[:300]}")
+
+
+# A test search writes what it found and turned down here (JOBBYO_PREVIEW_OUT).
+PREVIEW_OUT = os.getenv("JOBBYO_PREVIEW_OUT", "").strip()
+_PREVIEW_RULE_REJECTS = []
+
+
+def write_preview(all_results):
+    if not PREVIEW_OUT:
+        return
+    jobs = [j for js in DRY_RUN_BUCKET.values() for j in js]
+    keep = ("title", "company", "location", "job_url", "grade", "review_reason", "reason")
+    turned = []
+    for r in all_results:
+        for j in r.get("jobs_rejected_by_review") or []:
+            turned.append({"title": j.get("title"), "company": j.get("company"), "location": j.get("location"),
+                           "job_url": j.get("job_url"), "why": j.get("review_reason") or "", "by": "review"})
+    seen = {t["job_url"] for t in turned}
+    for j, why in _PREVIEW_RULE_REJECTS:
+        if j.get("job_url") not in seen and len(turned) < 60:
+            seen.add(j.get("job_url"))
+            turned.append({"title": j.get("title"), "company": j.get("company"), "location": j.get("location"),
+                           "job_url": j.get("job_url"), "why": why, "by": "rules"})
+    out = {"finished_at": datetime.now(timezone.utc).isoformat(),
+           "jobs": [{k: j.get(k) for k in keep} for j in jobs],
+           "turned_down": turned}
+    Path(PREVIEW_OUT).parent.mkdir(parents=True, exist_ok=True)
+    Path(PREVIEW_OUT).write_text(json.dumps(out, indent=2, default=str))
+    print(f"Preview: {len(jobs)} job(s), {len(turned)} turned down -> {PREVIEW_OUT}")
+
+
 def get_user_automation(uid):
+    return _with_prefs_override(_get_user_automation(uid))
+
+
+def _get_user_automation(uid):
     data = api_get(automation_url(uid))
 
     if isinstance(data, list):
@@ -1996,15 +2093,11 @@ def user_paid_debug_summary(user):
 
 
 def extract_job_preferences(automation):
-    prefs = automation.get("jobPreferences") or {}
-
-    if not prefs:
-        prefs = (
-            automation.get("settings", {})
-            .get("jobPreferences", {})
-        )
-
-    return prefs or {}
+    # The app saves settings.jobPreferences; an old top-level copy only fills
+    # gaps (one partial copy hid a user's titles and kept her old places).
+    top = automation.get("jobPreferences") or {}
+    saved = (automation.get("settings") or {}).get("jobPreferences") or {}
+    return {**top, **saved} if saved else top
 
 
 SELECTED_JOBS_KEY = "selectedJobs"
@@ -5793,6 +5886,9 @@ def extract_automation_job_titles(automation, limit=40):
             if looks_like_role_title(title):
                 titles.append(title)
 
+    # A one-off broader search (JOBBYO_BROADER_TITLES, "|"-separated): these first.
+    titles = [t.strip() for t in os.getenv("JOBBYO_BROADER_TITLES", "").split("|") if t.strip()] + titles
+
     seen = set()
     output = []
     for title in titles:
@@ -6495,6 +6591,28 @@ def _build_hc_query(automation, search_contract, user_profile, persona=None):
     return keywords, locations, workplace_type
 
 
+def _hc_country(locations, automation):
+    """(name, ISO code) of the country to search, from their places or their address."""
+    address = (((automation or {}).get("settings") or {}).get("address") or {}).get("country") or ""
+    for place in list(locations or []) + [address]:
+        for piece in [str(place)] + re.split(r"[,()]", str(place)):
+            code = fit_ranker._country_of(piece.strip()) if piece.strip() else None
+            if code:
+                return fit_ranker._COUNTRY_NAMES.get(code, piece.strip()), code
+    return None
+
+
+def _hc_search_url(keyword, country):
+    """A hiring.cafe search link for one country: the actor's own location field
+    only knows the United States, but a search link filters any country."""
+    name, code = country
+    state = {"locations": [{"formatted_address": name, "types": ["country"],
+                            "address_components": [{"long_name": name, "short_name": code, "types": ["country"]}],
+                            "options": {"flexible_regions": []}}],
+             "searchQuery": keyword}
+    return "https://hiring.cafe/?searchState=" + quote(json.dumps(state, separators=(",", ":")))
+
+
 def fetch_hiring_cafe_for_user(automation, search_contract, user_profile, avoid_urls, rejected_companies, persona=None, limit=None):
     """Fetch and locally-score Hiring.cafe candidates for one user via Apify.
 
@@ -6502,32 +6620,41 @@ def fetch_hiring_cafe_for_user(automation, search_contract, user_profile, avoid_
     across keywords so total raw cost stays the same.
     No-GPT mode: more keywords with higher maxItems budget.
     """
-    global _HC_LAST_ERROR
+    global _HC_LAST_ERROR, _HC_SPENT_USD
     if not ENABLE_HIRING_CAFE_PREFETCH:
         return [], 0
 
     base_limit = limit or HIRING_CAFE_MAX_ITEMS
     keywords, _locations, workplace_type = _build_hc_query(automation, search_contract, user_profile, persona=persona)
     # The Apify HC actor takes a single location string.
-    location = _locations[0] if _locations else ""
+    location = os.getenv("JOBBYO_HC_LOCATION", "").strip() or (_locations[0] if _locations else "")  # a one-off override
+    country = None if location in HIRING_CAFE_SUPPORTED_LOCATIONS else _hc_country([location] + list(_locations or []), automation)
     if NO_GPT_MODE:
         extra_keywords = extract_automation_job_titles(automation, limit=NOGPT_HIRING_CAFE_KEYWORDS)
         keywords = list(dict.fromkeys([k for k in extra_keywords + keywords if k]))[:NOGPT_HIRING_CAFE_KEYWORDS]
     else:
         # Paid per result: a couple of titles per run, rotating through all of
         # the user's titles day by day so every title gets its turn.
-        _titles = all_search_titles(automation, persona, user_profile) or keywords
+        # Their own titles (as they typed them) before the translated and AI-added ones.
+        _own = extract_automation_job_titles(automation, limit=20)
+        _titles = _own or all_search_titles(automation, persona, user_profile) or keywords
         _start = (datetime.now(timezone.utc).timetuple().tm_yday * HC_TITLES_PER_RUN) % max(1, len(_titles))
+        if os.getenv("JOBBYO_BROADER_TITLES", "").strip():
+            _start = 0  # a one-off broader search: its titles, not today's turn
         keywords = (_titles[_start:] + _titles[:_start])[:HC_TITLES_PER_RUN]
     if not keywords:
         print("Hiring.cafe: no keyword extracted — skipping prefetch")
         return [], 0
 
     per_keyword_limit = max(8, base_limit // max(1, len(keywords))) if not NO_GPT_MODE else max(25, base_limit // max(1, len(keywords)))
-    print(f"\nHiring.cafe prefetch  keywords={keywords!r}  location={location!r}  type={workplace_type}  maxItems/keyword={per_keyword_limit}")
+    print(f"\nHiring.cafe prefetch  keywords={keywords!r}  location={(country[0] + ' (search link)') if country else location!r}  type={workplace_type}  maxItems/keyword={per_keyword_limit}")
 
     raw_items_all = []
     for kw in keywords:
+        left = hc_budget_left()
+        if left is not None and left < per_keyword_limit * COST_PER_HC_RESULT:
+            print(f"Hiring.cafe: budget reached (${_HC_SPENT_USD:.2f} of ${HC_BUDGET_USD:.2f}) — no more HC calls")
+            break
         try:
             actor_input = {"keyword": kw, "workplaceType": workplace_type, "maxItems": per_keyword_limit}
             # The HC actor returns 0 results for any location it does not
@@ -6537,6 +6664,8 @@ def fetch_hiring_cafe_for_user(automation, search_contract, user_profile, avoid_
             # our own location policy filter the rest downstream.
             if location in HIRING_CAFE_SUPPORTED_LOCATIONS:
                 actor_input["location"] = location
+            elif country:
+                actor_input = {"startUrls": [{"url": _hc_search_url(kw, country)}], "maxItems": per_keyword_limit}
 
             resp = requests.post(
                 f"https://api.apify.com/v2/acts/{APIFY_HIRING_CAFE_ACTOR_ID}/run-sync-get-dataset-items",
@@ -6553,7 +6682,8 @@ def fetch_hiring_cafe_for_user(automation, search_contract, user_profile, avoid_
             raw_items = resp.json()
             if isinstance(raw_items, list):
                 raw_items_all.extend(raw_items)
-                print(f"Hiring.cafe: keyword={kw!r} → {len(raw_items)} raw results")
+                _HC_SPENT_USD += len(raw_items) * COST_PER_HC_RESULT
+                print(f"Hiring.cafe: keyword={kw!r} → {len(raw_items)} raw results (HC spent this run ${_HC_SPENT_USD:.2f})")
             else:
                 print(f"Hiring.cafe: unexpected response type {type(raw_items).__name__} for keyword={kw!r}")
         except Exception as e:
@@ -7210,7 +7340,7 @@ def find_jobs_for_user(
     )
     _LEARNED_REVIEW_CONTEXT[user_profile.get("uid")] = "\n\n".join(p for p in [
         feedback_learning.review_context(learned_notes, rejected_jobs_from_automation),
-        team_corrections.review_context(user_profile.get("uid") or ""),
+        team_corrections.review_context(user_profile.get("uid") or "") + os.getenv("JOBBYO_REVIEW_NOTE", ""),
         calibration_preference_context(automation),
     ] if p)
     if learned_notes.get("rules") or learned_notes.get("blocked_companies"):
@@ -7456,6 +7586,8 @@ def find_jobs_for_user(
             home_country=user_country(automation),
         )
         round_metrics["fit_rejected"] = round_metrics.get("fit_rejected", 0) + len(_fit_rejected)
+        if PREVIEW_OUT:
+            _PREVIEW_RULE_REJECTS.extend(_fit_rejected[:40])
 
     # PROPER FIX: pre-grade the full HC/Jobo pool with a single AI review call
     # before batching. Every pool job gets an AI grade + reason upfront so that:
@@ -8546,6 +8678,10 @@ def run_round(
         email = user.get("email")
         display_name = user.get("displayName")
         SKIP_SAVE = user.get("_skip_save", False)
+        apply_user_overrides(uid)
+        if HC_ONLY and hc_budget_left() is not None and hc_budget_left() < 8 * COST_PER_HC_RESULT:
+            print(f"\nHiring Cafe budget spent (${_HC_SPENT_USD:.2f}) — stopping before {email}.")
+            break
 
         print("\n\n############################################################")
         print(f"ROUND {round_number} USER: {display_name} — {email} — {uid}")
@@ -9539,6 +9675,7 @@ def main():
 
     if not single_user_mode and not DRY_RUN:
         _save_empty_today([uid for uid, r in results_by_uid.items() if not r.get("jobs_added")])
+    write_preview(all_results)
 
     # Company ingestion runs BEFORE the Slack report now (used to run after) so the
     # report can include how many new companies were added this run.
