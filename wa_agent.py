@@ -7,8 +7,9 @@ break the webapp's API or the search server:
 
     python wa_agent.py
 
-- Reads new WhatsApp messages from 2chat every few seconds (only the numbers in
-  WA_AGENT_USERS="+34600000000=<uid>,..."), and replies through 2chat.
+- Never polls 2chat (each read costs API quota): the backend's WhatsApp webhook
+  (2chat pushes every incoming message there, free) posts each message to
+  POST /incoming, text included, and we reply through 2chat.
 - Uses the search server's admin API for the market scan, test searches and
   saved search settings; the backend API for their job preferences and list.
 - The backend's own WhatsApp webhook ignores these numbers once
@@ -33,31 +34,75 @@ import requests
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [wa-agent] %(message)s")
 log = logging.getLogger("wa-agent").info
 
-MODEL = os.getenv("WA_AGENT_MODEL", "claude-opus-5-5")
+MODEL = os.getenv("WA_AGENT_MODEL", "claude-sonnet-5-5")
 TWOCHAT = "https://api.p.2chat.io/open"
 TWOCHAT_KEY = os.getenv("TWOCHAT_API_KEY", "")
 FROM_NUMBER = os.getenv("TWOCHAT_FROM_NUMBER", "")
+# our number is an official WhatsApp Business API number: 2chat's /waba/ endpoints
+# (free text only within 24h of their last message)
+TWOCHAT_PREFIX = "waba" if os.getenv("TWOCHAT_WABA", "1") == "1" else "whatsapp"
 SEARCH_API = os.getenv("WA_AGENT_SEARCH_API", "http://jobbyo-search:8000").rstrip("/")
 ADMIN_KEY = os.getenv("JOBBYO_ADMIN_API_KEY", "")
 BACKEND = os.getenv("JOBBYO_BACKEND_URL", "https://fastapi-service-03-160893319817.europe-southwest1.run.app").rstrip("/")
 STATE_DIR = Path(os.getenv("WA_AGENT_STATE_DIR", str(Path(__file__).parent / "run_logs" / "wa_agent")))
-POLL_SECONDS = int(os.getenv("WA_AGENT_POLL_SECONDS", "8"))
 DAILY_TESTS = int(os.getenv("WA_AGENT_DAILY_TEST_SEARCHES", "4"))
 DAILY_SCANS = int(os.getenv("WA_AGENT_DAILY_SCANS", "1"))
 APP_URL = "https://app.jobbyo.ai/auto-apply"
-# Until the backend ignores these numbers, leave its own commands to it
-BACKEND_IGNORES = os.getenv("WA_AGENT_BACKEND_IGNORES", "") == "1"
-_COMMAND = re.compile(r"^\s*(yes|y|si|sí|ok|approve|no|n|skip)\b", re.I)
 
-USERS = {}
+ENV_USERS = {}
 for pair in os.getenv("WA_AGENT_USERS", "").split(","):
     if "=" in pair:
         phone, uid = pair.split("=", 1)
         if re.sub(r"\D", "", phone) and uid.strip():
-            USERS[re.sub(r"\D", "", phone)] = uid.strip()
+            ENV_USERS[re.sub(r"\D", "", phone)] = uid.strip()
+
+
+class _Users(dict):
+    """digits -> uid of everyone the agent talks to: WA_AGENT_USERS plus the
+    clients switched on in the admin (users.json in the state dir)."""
+
+    def refresh(self):
+        try:
+            saved = json.loads((STATE_DIR / "users.json").read_text())
+        except (OSError, ValueError):
+            saved = {}
+        fresh = dict(ENV_USERS)
+        fresh.update({p: u["uid"] for p, u in saved.items() if u.get("on") and u.get("uid")})
+        self.clear()
+        self.update(fresh)
+        return self
+
+
+USERS = _Users()
 
 claude = anthropic.Anthropic()
 STATE_DIR.mkdir(parents=True, exist_ok=True)
+USERS.refresh()
+
+# Spend caps for the whole agent per day (all clients together)
+DAILY_CLAUDE_USD = float(os.getenv("WA_AGENT_DAILY_CLAUDE_USD", "10"))
+DAILY_TESTS_ALL = int(os.getenv("WA_AGENT_DAILY_TEST_SEARCHES_ALL", "30"))
+DAILY_SCANS_ALL = int(os.getenv("WA_AGENT_DAILY_SCANS_ALL", "15"))
+PRICE_IN, PRICE_OUT, PRICE_CACHE_READ = 2.0, 10.0, 0.1  # $ per 1M tokens (Sonnet 5.5)
+_BUDGET_LOCK = threading.Lock()
+
+
+def budget(add=None):
+    """Today's spend for all clients; add={"claude": usd, "tests": 1, ...}."""
+    path = STATE_DIR / "budget.json"
+    with _BUDGET_LOCK:
+        try:
+            b = json.loads(path.read_text())
+        except (OSError, ValueError):
+            b = {}
+        day = now().strftime("%Y-%m-%d")
+        if b.get("day") != day:
+            b = {"day": day, "claude": 0.0, "tests": 0, "scans": 0}
+        for k, v in (add or {}).items():
+            b[k] = b.get(k, 0) + v
+        if add:
+            path.write_text(json.dumps(b))
+        return b
 
 
 def now():
@@ -108,28 +153,21 @@ def send(phone, state, text):
     if not text:
         return False
     try:
-        r = requests.post(f"{TWOCHAT}/whatsapp/send-message", headers=_h(), timeout=20,
+        r = requests.post(f"{TWOCHAT}/{TWOCHAT_PREFIX}/send-message", headers=_h(), timeout=20,
                           json={"from_number": FROM_NUMBER, "to_number": f"+{phone}", "text": text})
         ok = r.status_code < 300 and (r.json() or {}).get("success") is not False
+        why = "" if ok else f"2chat {r.status_code}: {r.text[:300]}"
     except Exception as e:
-        log(f"send to …{phone[-4:]} failed: {e}")
-        ok = False
+        ok, why = False, str(e)[:300]
     sent = state.setdefault("sent", [])
     sent.append(_fingerprint(text))
     del sent[:-80]
-    state.setdefault("transcript", []).append({"at": now().isoformat(), "from": "agent", "text": text, "ok": ok})
+    state.setdefault("transcript", []).append({"at": now().isoformat(), "from": "agent", "text": text, "ok": ok,
+                                               **({"error": why} if why else {})})
     save_state(phone, state)
     if not ok:
-        log(f"send to …{phone[-4:]} failed")
+        log(f"send to …{phone[-4:]} failed: {why}")
     return ok
-
-
-def fetch_messages(phone):
-    r = requests.get(f"{TWOCHAT}/whatsapp/messages/{FROM_NUMBER}/+{phone}", headers=_h(),
-                     params={"page_number": 0}, timeout=20)
-    r.raise_for_status()
-    msgs = (r.json() or {}).get("messages") or []
-    return sorted(msgs, key=lambda m: m.get("created_at") or "")
 
 
 # ── the search server and the backend ───────────────────────────────────────
@@ -227,6 +265,45 @@ TOOLS = [
                          "required": ["job_urls"]},
     },
     {
+        "name": "get_jobs",
+        "description": "Their jobs in Jobbyo, newest first, each with a number, title, company, place, match score, why it "
+                       "matches, a short summary, link and status. which: 'waiting' = new matches waiting for their yes or no "
+                       "(default), 'today' = added today, 'applications' = jobs they approved with where each application is "
+                       "(applying, applied, with the team, closed), 'all'. Use this whenever they ask about their jobs, "
+                       "matches or applications - never say you can't see them.",
+        "input_schema": {"type": "object", "additionalProperties": False,
+                         "properties": {"which": {"type": "string", "enum": ["waiting", "today", "applications", "all"]},
+                                        "limit": {"type": "integer", "description": "How many, 1-20 (default 10)"}},
+                         "required": []},
+    },
+    {
+        "name": "job_details",
+        "description": "The full description of one of their jobs (from get_jobs), to answer questions about it or summarize it.",
+        "input_schema": {"type": "object", "additionalProperties": False,
+                         "properties": {"job_url": {"type": "string"}}, "required": ["job_url"]},
+    },
+    {
+        "name": "decide_jobs",
+        "description": "Approves or skips jobs waiting for their yes or no, exactly as the app's Approve and Skip buttons. "
+                       "Approve = Jobbyo starts applying for them right away. ONLY the jobs they clearly named in this "
+                       "conversation (e.g. 'yes to 1 and 3', 'skip the Akamai one', 'approve all'). If unsure which, ask. "
+                       "Put why they skipped in feedback when they said it (it improves their next matches).",
+        "input_schema": {"type": "object", "additionalProperties": False,
+                         "properties": {"approve": {"type": "array", "items": {"type": "string"}, "description": "job_urls"},
+                                        "skip": {"type": "array", "items": {"type": "string"}, "description": "job_urls"},
+                                        "feedback": {"type": "string"},
+                                        "user_said": {"type": "string", "description": "Their own words"}},
+                         "required": ["user_said"]},
+    },
+    {
+        "name": "remember",
+        "description": "Saves a short fact about them for every future conversation and for the team: what they want or "
+                       "don't want, languages, constraints, preferences (e.g. 'Speaks Spanish fluently', 'No agencies', "
+                       "'Open to Madrid only if hybrid'). One fact per call. Don't save what's already in their settings.",
+        "input_schema": {"type": "object", "additionalProperties": False,
+                         "properties": {"note": {"type": "string"}}, "required": ["note"]},
+    },
+    {
         "name": "hand_off",
         "description": "Passes the conversation to the Jobbyo team (a person replies) and stops you replying: for complaints, "
                        "billing, account or application problems, anything you can't do, or when they ask for a person.",
@@ -243,14 +320,19 @@ What you do:
 - Before anything is saved, show what a change would do: run test_search and share what it found and some it turned down (with the reason), so they see how the search picks.
 - Save only what they clearly agree to (save_changes). Repeat the exact change back first ("So: Madrid, hybrid only. Save it?"). Never save on a vague or unclear reply.
 - Learn from their reactions. "too junior", "no agencies", "I speak Spanish" -> a note in the next change.
-- Add jobs to their list (add_jobs) only when they ask for those jobs. You never apply for them; they approve in the app ({APP_URL}).
+- When they tell you something lasting about themselves (languages, what they won't do, constraints), save it with remember.
+- A message starting "(From the Jobbyo team, not from the client" is an instruction from your team: do it, and write to the client normally, without mentioning the instruction.
+- Their matches and applications: get_jobs shows them (title, company, why it matches, status). Share them as a numbered list; \
+job_details when they ask about one. They can approve or skip right here: "yes 1 3", "skip 2, too junior" -> decide_jobs, then confirm \
+in one line what you approved (Jobbyo applies now) and skipped. Approving starts a real application, so only what they clearly said.
+- Add jobs from a test search to their list (add_jobs) only when they ask for those jobs. They can also approve in the app ({APP_URL}).
 
 How you write:
 - WhatsApp: short messages, plain sentences, *bold* for job titles only, at most one or two emoji. No headings, no markdown tables, no long lists.
 - Jobs as a numbered list: *Title* - Company (place) and one short reason, plus the link.
 - Their language: reply in the language they write in.
 - If what they said is unclear, ask one short question instead of guessing.
-- Before a tool that takes minutes, send one short line first ("Give me ~10 minutes, testing that now 🔍").
+- Always acknowledge what they said before doing anything: confirm what you're about to do in one short line ("Got it, 80k in euros. Scanning your market now, about 5 minutes 🔍"). Never go quiet.
 
 Never: invent jobs, numbers or companies; promise interviews; ask for passwords or payment details; change anything they didn't agree to; \
 talk about other users. Billing, account or application problems, complaints, or a request for a person -> hand_off.
@@ -309,10 +391,11 @@ def tool_scan_market(uid, state, args):
     if not fresh or args.get("refresh"):
         if _today_count(state, "scans") >= DAILY_SCANS and fresh:
             pass  # use the one we have
-        elif _today_count(state, "scans") >= DAILY_SCANS:
+        elif _today_count(state, "scans") >= DAILY_SCANS or budget()["scans"] >= DAILY_SCANS_ALL:
             return {"error": "Daily scan limit reached. Use what you know, or try tomorrow."}
         else:
             _count(state, "scans")
+            budget({"scans": 1})
             started = now()
             search_api("POST", f"/admin/search/users/{uid}/doctor/scan", json={"budget": 0.6})
 
@@ -366,11 +449,14 @@ def _run_options(changes):
 
 
 def tool_test_search(uid, state, args):
+    if budget()["tests"] >= DAILY_TESTS_ALL:
+        return {"error": "The test-search limit for today is reached. Offer to do it tomorrow."}
     if _today_count(state, "tests") >= DAILY_TESTS:
         return {"error": f"Daily limit of {DAILY_TESTS} test searches reached. Suggest saving the best option or trying tomorrow."}
     changes = args.get("changes") or {}
     prefs, _ = _prefs_override(uid, changes)
     _count(state, "tests")
+    budget({"tests": 1})
     started = search_api("POST", f"/admin/search/users/{uid}/preview",
                          json={"prefs": prefs, "options": _run_options(changes),
                                "count": max(3, min(int(args.get("jobs_wanted") or 6), 10))})
@@ -379,7 +465,15 @@ def tool_test_search(uid, state, args):
     def done():
         x = search_api("GET", f"/admin/search/previews/{pid}")
         return x if x["status"] not in ("queued", "running") else None
-    res = _wait(done, 1800, 20)
+    told = {"slow": False}
+    begun = time.time()
+
+    def done_or_update():
+        if not told["slow"] and time.time() - begun > 15 * 60:
+            told["slow"] = True
+            send(state["phone"], state, "Still on it 🙏 This search is taking a bit longer than usual. I'll message you as soon as it's done.")
+        return done()
+    res = _wait(done_or_update, 2400, 20)
     if not res:
         return {"error": "The test search is taking too long. Say you'll message them when it's done."}
     out = res.get("result") or {}
@@ -440,21 +534,183 @@ def tool_add_jobs(uid, state, args):
             "grade": int(j.get("grade") or 0) if str(j.get("grade") or "").isdigit() else 0, "hand_picked": True})
         if r.status_code < 300:
             added.append(_job_line(j))
+            state.setdefault("told_jobs", []).append(url)  # they asked for it here: no new-jobs message
         else:
             missing.append(url)
     return {"added": added, "not_added": missing, "where": APP_URL}
 
 
+def tool_remember(uid, state, args):
+    note = str(args.get("note") or "").strip()[:300]
+    if not note:
+        return {"error": "Empty note"}
+    notes = state.setdefault("notes", [])
+    if note.lower() not in {n["text"].lower() for n in notes}:
+        notes.append({"text": note, "by": "agent", "at": now().isoformat()})
+        state["notes_version"] = state.get("notes_version", 0) + 1
+        state["notes_seen"] = state["notes_version"]  # the agent knows what it just wrote
+    save_state(state["phone"], state)
+    return {"saved": note, "all_notes": [n["text"] for n in notes]}
+
+
+CS_SLACK = os.getenv("SLACK_WEBHOOK_URL_CUSTOMER_SUCCESS", "")
+
+
+def _last_said(state):
+    """Their last message, for the team's alert."""
+    for m in reversed(state.get("messages") or []):
+        if m.get("role") != "user":
+            continue
+        content = m.get("content")
+        parts = [content] if isinstance(content, str) else [b.get("text", "") for b in content or [] if isinstance(b, dict) and b.get("type") == "text"]
+        text = " ".join(p for p in parts if p and not p.startswith("(")).strip()
+        if text:
+            return text
+    return ""
+
+
+def _alert_team(uid, state, reason):
+    """#customer-success hears every hand-off, so a person replies in 2chat soon."""
+    if not CS_SLACK:
+        return
+    phone = state["phone"]
+    try:
+        name = (json.loads((STATE_DIR / "users.json").read_text()).get(phone) or {}).get("name") or ""
+    except (OSError, ValueError):
+        name = ""
+    said = _last_said(state)
+    lines = [f":speech_balloon: *WhatsApp needs a person* - {name or 'a client'} (+{phone})",
+             f"*Why:* {reason or 'they asked for the team'}"]
+    if said:
+        lines.append(f"*They said:* {said[:500]}")
+    lines.append("The agent stopped replying. Answer them in 2chat.")
+
+    def post():
+        try:
+            requests.post(CS_SLACK, json={"text": "\n".join(lines)}, timeout=10)
+        except Exception as e:
+            log(f"hand-off alert not sent for …{phone[-4:]}: {e}")
+    threading.Thread(target=post, daemon=True).start()
+
+
 def tool_hand_off(uid, state, args):
+    already = state.get("paused")
     state["paused"] = True
     state["handoff"] = {"at": now().isoformat(), "reason": args.get("reason")}
     save_state(state["phone"], state)
     log(f"HAND-OFF …{state['phone'][-4:]}: {args.get('reason')}")
+    if not already:
+        _alert_team(uid, state, args.get("reason"))
     return {"ok": True, "tell_them": "Someone from the Jobbyo team will reply here soon."}
 
 
+# ── their jobs ──────────────────────────────────────────────────────────────
+
+AWAITING = {"", "pending", "waiting_approval", "in_queue"}
+HIDDEN = {"pending_review"}  # the team still checks these: not theirs to see yet
+APP_STATE = {"applied": "applied ✅", "in_progress": "applying now", "team": "the team is finishing it",
+             "closed": "the company closed the posting"}
+
+
+def _status(job, app):
+    s = (job.get("status") or "")
+    if s in AWAITING:
+        return "waiting for their yes or no"
+    if s == "rejected":
+        return "skipped"
+    if s in ("approved", "applied", "submitted"):
+        return "applied ✅"
+    if app and app.get("state") in APP_STATE:
+        return APP_STATE[app["state"]]
+    if s in ("review", "manual_review"):
+        return "the team is finishing it"
+    return "approved, application starting"
+
+
+def _their_jobs(uid):
+    jobs = [j for j in (get_automation(uid).get("selectedJobs") or [])
+            if j.get("job_url") and not j.get("removedByOperator") and (j.get("status") or "") not in HIDDEN]
+    return sorted(jobs, key=lambda j: str(j.get("addedAt") or ""), reverse=True)
+
+
+def _applications(uid):
+    try:
+        r = requests.get(f"{BACKEND}/automations/users/{uid}/assisted/applications", timeout=30)
+        r.raise_for_status()
+        return {a.get("job_url"): a for a in (r.json().get("applications") or [])}
+    except Exception:
+        return {}
+
+
+def tool_get_jobs(uid, state, args):
+    which = args.get("which") or "waiting"
+    limit = max(1, min(int(args.get("limit") or 10), 20))
+    jobs = _their_jobs(uid)
+    today = now().strftime("%Y-%m-%d")
+    if which == "waiting":
+        jobs = [j for j in jobs if (j.get("status") or "") in AWAITING]
+    elif which == "today":
+        jobs = [j for j in jobs if str(j.get("addedAt") or "").startswith(today)]
+    elif which == "applications":
+        jobs = [j for j in jobs if (j.get("status") or "") not in AWAITING | {"rejected"}]
+    apps = _applications(uid) if which != "waiting" else {}
+    total = len(jobs)
+    out = []
+    for n, j in enumerate(jobs[:limit], 1):
+        out.append({"n": n, "title": j.get("title"), "company": j.get("company"), "place": j.get("location"),
+                    "match_score": j.get("grade"), "why_it_matches": (j.get("reason") or "")[:140],
+                    "added": str(j.get("addedAt") or "")[:10], "status": _status(j, apps.get(j["job_url"])),
+                    "job_url": j["job_url"]})
+    state["shown_jobs"] = [o["job_url"] for o in out]
+    save_state(state["phone"], state)
+    return {"which": which, "total": total, "showing": len(out), "jobs": out, "app": APP_URL}
+
+
+def tool_job_details(uid, state, args):
+    url = args.get("job_url")
+    j = next((j for j in _their_jobs(uid) if j.get("job_url") == url), None)
+    if not j:
+        return {"error": "Not one of their jobs"}
+    return {"title": j.get("title"), "company": j.get("company"), "place": j.get("location"),
+            "match_score": j.get("grade"), "why_it_matches": j.get("reason"),
+            "description": (j.get("description") or "")[:4000], "status": _status(j, _applications(uid).get(url)),
+            "job_url": url}
+
+
+def tool_decide_jobs(uid, state, args):
+    mine = {j["job_url"]: j for j in _their_jobs(uid)}
+    done = {"approved": [], "skipped": [], "not_changed": []}
+    for key, status in (("approve", "needs_review"), ("skip", "rejected")):
+        for url in args.get(key) or []:
+            j = mine.get(url)
+            if not j or (j.get("status") or "") not in AWAITING:
+                done["not_changed"].append({"job_url": url, "why": "not waiting for their decision" if j else "not one of their jobs"})
+                continue
+            body = {"job_url": url, "status": status}  # what the app's Approve / Skip save
+            if status == "rejected" and args.get("feedback"):
+                body["feedback"] = str(args["feedback"])[:500]
+            r = requests.patch(f"{BACKEND}/automations/users/{uid}/jobs/status-by-id", json=body, timeout=30)
+            if r.status_code < 300:
+                done["approved" if status == "needs_review" else "skipped"].append(_job_line(j))
+            else:
+                done["not_changed"].append({"job_url": url, "why": f"save failed ({r.status_code})"})
+    state.setdefault("decisions", []).append({"at": now().isoformat(), "user_said": args.get("user_said"),
+                                              **{k: v for k, v in done.items() if v}})
+    save_state(state["phone"], state)
+    log(f"…{state['phone'][-4:]} decided: {len(done['approved'])} approved, {len(done['skipped'])} skipped")
+    return done
+
+
+SLOW_HINT = re.compile(r"minute|min\b|on it|scanning|searching|testing|give me", re.I)
+SLOW_TOOLS = {
+    "scan_market": "On it 🔍 I'm scanning your job market now. Give me about 5 minutes.",
+    "test_search": "On it 🧪 Running a test search now, nothing gets saved. It takes about 10 minutes.",
+}
+
 HANDLERS = {"get_status": tool_get_status, "scan_market": tool_scan_market, "test_search": tool_test_search,
-            "save_changes": tool_save_changes, "add_jobs": tool_add_jobs, "hand_off": tool_hand_off}
+            "save_changes": tool_save_changes, "add_jobs": tool_add_jobs, "hand_off": tool_hand_off,
+            "remember": tool_remember, "get_jobs": tool_get_jobs, "job_details": tool_job_details,
+            "decide_jobs": tool_decide_jobs}
 
 
 # ── the conversation ────────────────────────────────────────────────────────
@@ -463,21 +719,61 @@ def _blocks(content):
     return [b.model_dump(exclude_none=True) if hasattr(b, "model_dump") else b for b in content]
 
 
+def _repair(messages):
+    """A turn cut off mid-tool (a restart, a crash) leaves a tool call without its result,
+    and Claude then rejects every later request. Give each such call a result."""
+    fixed = []
+    for i, m in enumerate(messages):
+        fixed.append(m)
+        if m.get("role") != "assistant" or not isinstance(m.get("content"), list):
+            continue
+        ids = [b.get("id") for b in m["content"] if isinstance(b, dict) and b.get("type") == "tool_use"]
+        if not ids:
+            continue
+        nxt = messages[i + 1] if i + 1 < len(messages) else None
+        have = {b.get("tool_use_id") for b in (nxt or {}).get("content", []) if isinstance(b, dict) and b.get("type") == "tool_result"} \
+            if nxt and nxt.get("role") == "user" and isinstance(nxt.get("content"), list) else set()
+        missing = [{"type": "tool_result", "tool_use_id": t, "is_error": True, "content": "Interrupted - this didn't finish."}
+                   for t in ids if t not in have]
+        if not missing:
+            continue
+        if have:  # results there, some missing: add them to that message
+            nxt["content"] = missing + nxt["content"]
+        else:
+            fixed.append({"role": "user", "content": missing})
+    messages[:] = fixed
+    return messages
+
+
 def run_turn(phone, uid, state, text):
-    messages = state.setdefault("messages", [])
-    if len(messages) > 120:  # start a fresh conversation, carrying what matters
+    messages = _repair(state.setdefault("messages", []))
+    if len(messages) > 40:  # start a fresh conversation, carrying what matters
         state["archived"] = state.get("archived", 0) + 1
         carry = json.dumps({"saved_changes": state.get("saved_changes", [])[-5:]})[:3000]
+        state["notes_seen"] = None  # show the notes again in the fresh conversation
         messages = state["messages"] = [{"role": "user", "content": f"(Earlier conversation: what was agreed: {carry})"},
                                         {"role": "assistant", "content": "Noted."}]
-    messages.append({"role": "user", "content": text})
+    content = [{"type": "text", "text": text}]
+    if state.get("notes") and state.get("notes_seen") != state.get("notes_version"):
+        content.append({"type": "text", "text": "(Context for you, not from them - what we know about this person: "
+                        + "; ".join(n["text"] for n in state["notes"]) + ")"})
+        state["notes_seen"] = state.get("notes_version")
+    messages.append({"role": "user", "content": content})
     for _ in range(12):
         try:
+            if budget()["claude"] >= DAILY_CLAUDE_USD:
+                log(f"daily Claude budget reached (${DAILY_CLAUDE_USD})")
+                send(phone, state, "Thanks! Someone from the Jobbyo team will get back to you here shortly 🙏")
+                tool_hand_off(uid, state, {"reason": "agent's daily budget reached"})
+                return
             resp = claude.beta.messages.create(
                 model=MODEL, max_tokens=16000, system=SYSTEM, tools=TOOLS, messages=messages,
-                output_config={"effort": "medium"},
+                output_config={"effort": "medium"}, cache_control={"type": "ephemeral"},
                 betas=["server-side-fallback-2026-07-01"], fallbacks="default",
             )
+            u = resp.usage
+            budget({"claude": ((u.input_tokens + (u.cache_creation_input_tokens or 0) * 1.25) * PRICE_IN
+                               + (u.cache_read_input_tokens or 0) * PRICE_CACHE_READ + u.output_tokens * PRICE_OUT) / 1e6})
         except anthropic.APIStatusError as e:
             log(f"Claude error {e.status_code}: {e.message}")
             send(phone, state, "Sorry, I'm having a hiccup on my side. Give me a few minutes 🙏")
@@ -498,11 +794,16 @@ def run_turn(phone, uid, state, text):
             send(phone, state, t)
         if resp.stop_reason != "tool_use":
             return
+        slow = [b.name for b in resp.content if b.type == "tool_use" and b.name in SLOW_TOOLS]
+        if slow and not any(SLOW_HINT.search(t) for t in texts):  # never leave them waiting in silence
+            send(phone, state, SLOW_TOOLS[slow[0]])
         results = []
         for b in resp.content:
             if b.type != "tool_use":
                 continue
             log(f"…{phone[-4:]} tool {b.name} {json.dumps(b.input)[:200]}")
+            state.setdefault("transcript", []).append({"at": now().isoformat(), "from": "tool", "tool": b.name,
+                                                       "text": json.dumps(b.input or {}, ensure_ascii=False)[:400]})
             try:
                 out = HANDLERS[b.name](uid, state, b.input or {})
                 results.append({"type": "tool_result", "tool_use_id": b.id, "content": json.dumps(out, default=str)[:20000]})
@@ -516,62 +817,451 @@ def run_turn(phone, uid, state, text):
     send(phone, state, "Let me look into this a bit more and get back to you.")
 
 
-def _is_ours(msg, state):
-    return _fingerprint((msg.get("message") or {}).get("text") or "") in set(state.get("sent") or [])
+INBOX = {}  # phone -> texts waiting for the next turn
+LOCKS = {}
 
 
-def poll_once(phone, uid):
-    state = load_state(phone)
-    state["phone"], state["uid"] = phone, uid
-    msgs = fetch_messages(phone)
-    if "last_in_at" not in state:  # first start: don't answer old history
-        state["last_in_at"] = max((m.get("created_at") or "" for m in msgs), default="")
+# ── permission: we only message people first after they said YES ────────────
+
+ASK_TEXT = """Hi{first} 👋 This is the Jobbyo team.
+
+We'd like your permission before we message you here on WhatsApp.
+
+*Why WhatsApp?* When we find new matches for you, we'd let you know right away so you can approve them in seconds. The faster you approve, the faster we can apply, and you stay in control of every application.
+
+If you say yes, we'd send:
+📋 *New matches:* each with its link, as soon as we find them
+✅ *Quick approval:* reply "yes 1 3" to approve the jobs you like
+❓ *Only when needed:* a short question if an application asks for something only you know
+
+You could also message us anytime to change your search or ask how your applications are going.
+
+Reply *YES* if you'd like this.
+
+If you don't reply, or you'd rather not, we won't message you here again. Your privacy matters to us, and you can reply *STOP* at any time to end all messages.
+
+Thank you 🙏"""
+YES_TEXT = """Thank you{first}! 🙌 You're all set.
+
+Here's everything you can do here, anytime:
+
+📋 *See your matches*: "show my jobs"
+✅ *Approve or skip*: "yes 1 3", "yes all" or "skip 2"
+🔍 *Job details*: "tell me more about job 2"
+📊 *Check your applications*: "how are my applications going?"
+🎯 *Change your search*: titles, cities, remote, salary… e.g. "add New York" or "only remote roles"
+🌍 *Check your market*: "how many jobs are there for me?"
+🔗 *Send us a job you found*: paste the link and we'll apply for you
+💬 *Tell us anything*: your preferences, availability, or questions for our team
+
+The sooner you approve, the sooner we apply (early applicants get more replies).
+
+Reply *STOP* anytime to end messages."""
+# Their yes came from the app: same guide as YES_TEXT, with a hello first
+WELCOME_TEXT = "Hi{first} 👋 This is the Jobbyo team. Thanks for saying yes in the app, you're all set.\n" + YES_TEXT.split("\n", 1)[1]
+NO_TEXT = "No problem at all, thank you for letting us know. We won't message you here again 🙏"
+STOP_TEXT = "Done. We won't message you here again. If you ever change your mind, just reply *START* 🙂"
+YES_WORDS = {"yes", "y", "yeah", "yep", "yes please", "sure", "ok", "okay", "sim", "si", "sí", "start", "subscribe"}
+NO_WORDS = {"no", "n", "nope", "no thanks", "no thank you", "não", "nao"}
+STOP_WORDS = {"stop", "unsubscribe", "stop messages", "stop please", "please stop", "parar", "pare", "cancelar", "remove me"}
+
+
+def allowed(state):
+    """May we message them first (new jobs)? Only after a YES. People who already wrote
+    to us before we started asking count as yes; STOP or NO is final until START."""
+    c = state.get("consent")
+    if c:
+        return c == "yes"
+    if state.get("consent_asked"):
+        return False
+    return any(t.get("from") == "user" for t in state.get("transcript") or [])
+
+
+def _consent_reply(phone, state, text):
+    """YES / NO / STOP / START, answered here without the AI. True = this message is done."""
+    w = re.sub(r"[^\w\s]", "", text.lower()).strip()
+    w = re.sub(r"\s+", " ", w)
+    asked = state.get("consent_asked") and not state.get("consent")
+    first = _first_name(phone) or (state.get("name") or "").strip().split(" ")[0]
+    first = f", {first.capitalize()}" if first else ""
+    if w in STOP_WORDS or (asked and w in NO_WORDS):
+        reply = STOP_TEXT if w in STOP_WORDS else NO_TEXT
+        state.update({"consent": "no", "consent_at": now().isoformat()})
+    elif w in YES_WORDS and (asked or state.get("consent") == "no"):
+        reply = YES_TEXT.format(first=first)
+        state.update({"consent": "yes", "consent_at": now().isoformat()})
+        if phone not in USERS and state.get("uid"):
+            set_user(phone, state["uid"], True, state.get("name") or "", "whatsapp-yes")
+    else:
+        return False
+    log(f"…{phone[-4:]} WhatsApp permission: {state['consent']}")
+    msgs = _repair(state.setdefault("messages", []))
+    msgs.append({"role": "user", "content": text})
+    msgs.append({"role": "assistant", "content": reply})
+    send(phone, state, reply)  # saves the state
+    return True
+
+
+def take_message(phone, text, msg_id=""):
+    """A message the backend's webhook passed on: answered in its own thread, one
+    turn at a time per person - messages that arrive mid-turn go into the next one."""
+    uid = USERS.get(phone)
+    text = (text or "").strip()
+    if not uid or not text:
+        return False
+    lock = LOCKS.setdefault(phone, threading.Lock())
+    with lock:
+        state = load_state(phone)
+        seen = state.setdefault("seen_ids", [])
+        if msg_id and msg_id in seen:
+            return True  # 2chat sent the same message twice
+        if msg_id:
+            seen.append(msg_id)
+            del seen[:-200]
+        state["phone"], state["uid"] = phone, uid
+        state.setdefault("transcript", []).append({"at": now().isoformat(), "from": "user", "text": text})
         save_state(phone, state)
+        if _consent_reply(phone, state, text):
+            return True
+        INBOX.setdefault(phone, []).append(text)
+    threading.Thread(target=_answer, args=(phone,), daemon=True).start()
+    return True
+
+
+def _answer(phone):
+    turn = LOCKS.setdefault(phone + ":turn", threading.Lock())
+    if not turn.acquire(blocking=False):
+        return  # a turn is running: it picks these messages up when it ends
+    try:
+        while True:
+            with LOCKS[phone]:
+                texts = INBOX.pop(phone, [])
+            if not texts:
+                return
+            state = load_state(phone)
+            if state.get("paused"):
+                continue  # a person has the chat: it's in the transcript for them
+            log(f"…{phone[-4:]} says: {' | '.join(texts)[:200]}")
+            try:
+                run_turn(phone, USERS.get(phone) or state.get("uid"), state, "\n".join(texts))
+            except Exception as e:
+                log(f"…{phone[-4:]} turn failed: {e}")
+    finally:
+        turn.release()
+
+
+# ── new jobs: the backend tells us when jobs are added (a search batch or by hand) ──
+# No clock, no polling: one tiny event per add, then ONE WhatsApp per person once
+# things are quiet (several adds in a row = one message). Plain text, no Claude.
+NEW_JOBS_ON = os.getenv("WA_AGENT_NEW_JOBS", "1") == "1"
+NEW_JOBS_WAIT = int(os.getenv("WA_AGENT_NEW_JOBS_WAIT_SECONDS", "600"))
+NEW_JOBS_MAX_AGE_H = 48  # only jobs added in the last 2 days count as new
+_PENDING = {}  # uid -> Timer
+_PENDING_FILE = STATE_DIR / "new_jobs_pending.json"
+_PENDING_LOCK = threading.Lock()
+
+
+def _phone_for(uid):
+    USERS.refresh()
+    return next((p for p, u in USERS.items() if u == uid), None)
+
+
+def _first_name(phone):
+    try:
+        name = (json.loads((STATE_DIR / "users.json").read_text()).get(phone) or {}).get("name") or ""
+    except (OSError, ValueError):
+        name = ""
+    return name.split()[0] if name.strip() else ""
+
+
+def _pending_save():
+    try:
+        _PENDING_FILE.write_text(json.dumps({u: t.due for u, t in _PENDING.items()}))
+    except OSError:
+        pass
+
+
+def jobs_added(uid, delay=None, urls=None):
+    """Their list got new jobs: message them once it's been quiet for NEW_JOBS_WAIT.
+    urls: exactly these jobs (the admin picked them), else their new ones.
+    With the morning message on, a search's new jobs wait for it (team picks still go now)."""
+    if not NEW_JOBS_ON or not uid or not _phone_for(uid):
+        return False
+    if MORNING_ON and not urls:
+        return True  # they get them in the morning message
+    wait = NEW_JOBS_WAIT if delay is None else delay
+    with _PENDING_LOCK:
+        old = _PENDING.pop(uid, None)
+        if old:
+            old.cancel()
+        t = threading.Timer(wait, _send_new_jobs, args=(uid, urls))
+        t.daemon, t.due = True, time.time() + wait
+        _PENDING[uid] = t
+        t.start()
+        _pending_save()
+    return True
+
+
+def _resume_pending():
+    """After a restart: the messages that were still waiting to go out."""
+    try:
+        due = json.loads(_PENDING_FILE.read_text())
+    except (OSError, ValueError):
         return
-    new = [m for m in msgs if m.get("sent_by") == "user" and (m.get("created_at") or "") > state["last_in_at"]]
-    if not new:
+    for uid, at in due.items():
+        jobs_added(uid, max(30, at - time.time()))
+
+
+def _send_new_jobs(uid, urls=None, morning=False):
+    if not morning:
+        with _PENDING_LOCK:
+            _PENDING.pop(uid, None)
+            _pending_save()
+    phone = _phone_for(uid)
+    if not phone:
         return
-    state["last_in_at"] = new[-1]["created_at"]
-    texts = [((m.get("message") or {}).get("text") or "").strip() for m in new]
-    texts = [t for t in texts if t]
-    for t in texts:
-        state.setdefault("transcript", []).append({"at": now().isoformat(), "from": "user", "text": t})
-    save_state(phone, state)
-    if not texts or state.get("paused"):
+    turn = LOCKS.setdefault(phone + ":turn", threading.Lock())
+    if not turn.acquire(blocking=False):  # mid-conversation: right after it
+        if morning:
+            t = threading.Timer(120, _send_new_jobs, args=(uid, None, True))
+            t.daemon = True
+            t.start()
+        else:
+            jobs_added(uid, 120, urls)
         return
-    if not BACKEND_IGNORES:
-        # the backend's own job list / team question answers these, not us
-        before = [m for m in msgs if (m.get("created_at") or "") < new[0]["created_at"] and m.get("sent_by") != "user"]
-        last_out = before[-1] if before else None
-        last_text = ((last_out or {}).get("message") or {}).get("text") or ""
-        if last_out and not _is_ours(last_out, state) and (
-                ("to approve" in last_text and any(_COMMAND.match(t) for t in texts))
-                or last_text.startswith("Quick question from your Jobbyo team")):
-            log(f"…{phone[-4:]}: left to the backend")
+    try:
+        state = load_state(phone)
+        if state.get("paused") or state.get("paused_hard"):
+            log(f"…{phone[-4:]} new jobs not sent: a person has the chat")
             return
-    log(f"…{phone[-4:]} says: {' | '.join(texts)[:200]}")
-    run_turn(phone, uid, state, "\n".join(texts))
+        if not allowed(state):
+            log(f"…{phone[-4:]} new jobs not sent: no WhatsApp permission")
+            return
+        told = set(state.get("told_jobs") or [])
+        since = (now() - timedelta(hours=NEW_JOBS_MAX_AGE_H)).isoformat()[:19]
+        waiting = [j for j in _their_jobs(uid) if (j.get("status") or "") in AWAITING]
+        if urls:  # picked by the team: those, in their order
+            by_url = {j["job_url"]: j for j in waiting}
+            jobs = [by_url[u] for u in urls if u in by_url]
+        elif morning:  # today's: added since yesterday's morning message, not told yet
+            day = (now() - timedelta(hours=24)).isoformat()[:19]
+            jobs = [j for j in waiting if j["job_url"] not in told and str(j.get("addedAt") or "")[:19] >= day]
+        else:
+            jobs = [j for j in waiting if j["job_url"] not in told and str(j.get("addedAt") or "")[:19] >= since]
+        if not jobs:
+            return
+        shown = jobs[:10] if (urls or morning) else jobs[:5]
+        first = _first_name(phone)
+        name = " " + first.capitalize() if first else ""
+        if morning:
+            lines = [f"Good morning{name} ☀️ " + (f"{len(jobs)} new jobs today, waiting for your approval:" if len(jobs) > 1
+                                                  else "A new job today, waiting for your approval:")]
+        else:
+            lines = [f"Hi{name} 👋 " + (f"{len(jobs)} new jobs for you:" if len(jobs) > 1 else "A new job for you:")]
+        for n, j in enumerate(shown, 1):
+            lines.append(f"{n}. *{j.get('title') or 'Job'}*" + (f" - {j['company']}" if j.get("company") else "")
+                         + f"\n{j['job_url']}")
+        if len(jobs) > len(shown):
+            lines.append(f"+{len(jobs) - len(shown)} more in the app: {APP_URL}")
+        lines.append("Reply *yes 1 3* to apply or *skip 2*.")
+        text = "\n\n".join(lines)
+        state["phone"], state["uid"] = phone, uid
+        state["shown_jobs"] = [j["job_url"] for j in shown]
+        msgs = _repair(state.setdefault("messages", []))
+        msgs.append({"role": "user", "content": "(From Jobbyo, not from the client: "
+                     + ("the morning list of today's new jobs waiting for their approval. " if morning else "new matches were just added. ")
+                     + "You sent them this list; "
+                     "these are their numbers 1-%d, job_urls in order: %s)" % (len(shown), json.dumps(state["shown_jobs"]))})
+        msgs.append({"role": "assistant", "content": text})
+        if send(phone, state, text):  # saves the state
+            state["told_jobs"] = (list(told) + [j["job_url"] for j in shown])[-500:]
+            save_state(phone, state)
+            log(f"…{phone[-4:]} told about {len(shown)} {'waiting (morning)' if morning else 'new'} job(s)")
+    except Exception as e:
+        log(f"new jobs for {uid} failed: {e}")
+    finally:
+        turn.release()
 
 
-def poller():
-    log(f"Watching {len(USERS)} number(s), model {MODEL}, search {SEARCH_API}")
-    busy = set()
+# ── the morning message: everyone at the same time (08:30 Madrid time = CET/CEST) ──
+# By then every search of the day is done. One message per person with the jobs
+# waiting for their approval that they haven't been told about; none waiting = nothing.
+MORNING_ON = os.getenv("WA_AGENT_MORNING", "1") == "1"
+MORNING_AT = os.getenv("WA_AGENT_MORNING_AT", "08:30")
+MORNING_TZ = os.getenv("WA_AGENT_MORNING_TZ", "Europe/Madrid")
+_MORNING_FILE = STATE_DIR / "morning_last.json"
 
-    def handle(phone, uid):
+
+def _morning_due(tz, last):
+    """Today's date in tz if it's their morning time (and not later than 3 hours -
+    a restart at noon doesn't send it late) and it wasn't sent today, else None."""
+    from zoneinfo import ZoneInfo
+    hh, mm = (int(x) for x in MORNING_AT.split(":"))
+    local = datetime.now(ZoneInfo(tz))
+    today = local.date().isoformat()
+    due = local.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    return today if last != today and due <= local < due + timedelta(hours=3) else None
+
+
+def _morning_send(phone):
+    try:  # one person's error never stops the others
+        _send_new_jobs(USERS[phone], morning=True)
+    except Exception as e:
+        log(f"…{phone[-4:]} morning message failed: {e}")
+
+
+def morning_loop():
+    # Everyone at MORNING_AT Madrid time, except people with their own timezone
+    # ("morning_tz" in their state, e.g. America/Chicago): MORNING_AT in theirs.
+    while MORNING_ON:
         try:
-            poll_once(phone, uid)
+            try:
+                last = json.loads(_MORNING_FILE.read_text()).get("date")
+            except (OSError, ValueError):
+                last = None
+            today = _morning_due(MORNING_TZ, last)
+            phones = list(USERS.refresh())
+            if today:
+                _MORNING_FILE.write_text(json.dumps({"date": today}))  # once a day, even if it crashes midway
+                madrid = [p for p in phones if not load_state(p).get("morning_tz")]
+                log(f"morning message: {len(madrid)} number(s)")
+                for phone in madrid:
+                    _morning_send(phone)
+                    time.sleep(2)
+            for phone in phones:
+                state = load_state(phone)
+                tz = state.get("morning_tz")
+                day = tz and _morning_due(tz, state.get("morning_last"))
+                if day:
+                    with LOCKS.setdefault(phone, threading.Lock()):
+                        state = load_state(phone)
+                        state["morning_last"] = day
+                        save_state(phone, state)
+                    log(f"…{phone[-4:]} morning message ({tz})")
+                    _morning_send(phone)
         except Exception as e:
-            log(f"…{phone[-4:]} poll failed: {e}")
-        finally:
-            busy.discard(phone)
+            log(f"morning message failed: {e}")
+        time.sleep(60)
 
-    while True:
-        for phone, uid in USERS.items():
-            if phone not in busy:  # one conversation turn at a time per person
-                busy.add(phone)
-                threading.Thread(target=handle, args=(phone, uid), daemon=True).start()
-        time.sleep(POLL_SECONDS)
 
+def ask_permission(phone, uid, name=""):
+    """Sends the permission message, once - the agent needn't be on for them. A YES turns
+    it on; until then (and after NO / STOP) we never message them first."""
+    if len(phone) < 8 or not uid:
+        return {"sent": False, "error": "Save their WhatsApp number first"}
+    with LOCKS.setdefault(phone, threading.Lock()):
+        s = load_state(phone)
+        if s.get("consent") or s.get("consent_asked"):
+            return {"sent": False, "consent": s.get("consent") or "waiting"}
+        first = (_first_name(phone) or name or "").strip().split(" ")[0]
+        text = ASK_TEXT.format(first=f" {first.capitalize()}" if first else "")
+        s.update({"phone": phone, "uid": uid, "name": (name or "")[:80], "consent_asked": now().isoformat()})
+        s.setdefault("last_in_at", now().strftime("%Y-%m-%dT%H:%M:%S"))
+        msgs = _repair(s.setdefault("messages", []))
+        msgs.append({"role": "user", "content": "(From the Jobbyo team, not from the client: we sent them the message below "
+                     "asking permission to message them. YES/NO/STOP replies are handled automatically.)"})
+        msgs.append({"role": "assistant", "content": text})
+        ok = send(phone, s, text)
+        if not ok:  # didn't go out: let the team try again
+            s.pop("consent_asked", None)
+            save_state(phone, s)
+    log(f"…{phone[-4:]} asked for WhatsApp permission: {'sent' if ok else 'failed'}")
+    return {"sent": ok}
+
+
+def _ask_seen(phone):
+    """2chat's ticks on the permission message: 'read', 'delivered' or 'sent'."""
+    try:
+        r = requests.get(f"{TWOCHAT}/{TWOCHAT_PREFIX}/messages/{FROM_NUMBER}/+{phone}", headers=_h(),
+                         params={"page_number": 0}, timeout=2.5)
+        for m in (r.json() or {}).get("messages") or []:
+            if m.get("sent_by") == "api" and "like your permission" in str((m.get("message") or {}).get("text") or ""):
+                return "read" if m.get("read") else "delivered" if m.get("received") else "sent"
+    except Exception as e:
+        log(f"ticks for …{phone[-4:]} failed: {e}")
+    return "sent"
+
+
+def permissions():
+    """uid -> where the permission question stands, for everyone we asked."""
+    from concurrent.futures import ThreadPoolExecutor
+    asked = {}
+    for f in STATE_DIR.glob("*.json"):
+        if f.stem.isdigit():
+            st = load_state(f.stem)
+            if st.get("uid") and (st.get("consent_asked") or st.get("consent")):
+                asked[f.stem] = st
+    out, check = {}, []
+    for phone, st in asked.items():
+        row = {"phone": phone, "asked_at": st.get("consent_asked") or st.get("consent_at"), "answered_at": st.get("consent_at"),
+               "by": st.get("consent_by") or "whatsapp"}
+        if st.get("consent"):
+            row["status"] = st["consent"]  # yes / no
+        elif st.get("ask_read"):
+            row["status"] = "read"
+        else:
+            check.append(phone)
+        out[st["uid"]] = row
+    if check:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for phone, seen in zip(check, pool.map(_ask_seen, check)):
+                out[asked[phone]["uid"]]["status"] = seen
+                if seen == "read":  # read stays read: no need to ask 2chat again
+                    with LOCKS.setdefault(phone, threading.Lock()):
+                        st = load_state(phone)
+                        st["ask_read"] = True
+                        save_state(phone, st)
+    return out
+
+
+def opted_in(phone, uid, name=""):
+    """They said yes in the app ("Yes, Jobbyo can message me on WhatsApp"): that's their
+    YES - the agent turns on for them and says hello once."""
+    if len(phone) < 8 or not uid:
+        return {"ok": False, "error": "Need their number and user id"}
+    with LOCKS.setdefault(phone, threading.Lock()):
+        s = load_state(phone)
+        new = s.get("consent") != "yes"
+        s.update({"phone": phone, "uid": uid, "name": (name or s.get("name") or "")[:80],
+                  "consent": "yes", "consent_at": now().isoformat(), "consent_by": "app"})
+        s.setdefault("last_in_at", now().strftime("%Y-%m-%dT%H:%M:%S"))
+        save_state(phone, s)
+    set_user(phone, uid, True, name, "app-opt-in")
+    log(f"…{phone[-4:]} said yes to WhatsApp in the app" + ("" if new else " (again)"))
+    if new:
+        threading.Thread(target=_welcome, args=(phone,), daemon=True).start()
+    return {"ok": True, "welcome": new}
+
+
+def _welcome(phone):
+    with LOCKS.setdefault(phone, threading.Lock()):
+        s = load_state(phone)
+        first = (_first_name(phone) or s.get("name") or "").strip().split(" ")[0]
+        text = WELCOME_TEXT.format(first=f" {first.capitalize()}" if first else "")
+        msgs = _repair(s.setdefault("messages", []))
+        msgs.append({"role": "user", "content": "(From Jobbyo, not from the client: they said yes to WhatsApp messages in the app. "
+                     "You sent them this welcome.)"})
+        msgs.append({"role": "assistant", "content": text})
+        send(phone, s, text)
+
+
+def set_user(phone, uid, on, name="", who="admin"):
+    """Turns the agent on or off for one client (users.json)."""
+    path = STATE_DIR / "users.json"
+    try:
+        saved = json.loads(path.read_text())
+    except (OSError, ValueError):
+        saved = {}
+    saved = {p: u for p, u in saved.items() if u.get("uid") != uid or p == phone}  # one number per client
+    saved[phone] = {"uid": uid, "on": bool(on), "name": str(name or "")[:80], "by": str(who or "admin")[:40], "at": now().isoformat()}
+    path.write_text(json.dumps(saved, indent=1))
+    USERS.refresh()
+    if on:
+        s = load_state(phone)
+        if "last_in_at" not in s:  # start from now: never answer their old messages
+            s.update({"phone": phone, "uid": uid, "last_in_at": now().strftime("%Y-%m-%dT%H:%M:%S")})
+            save_state(phone, s)
+    return saved[phone]
 
 # ── a small admin API (inside the docker network only) ──────────────────────
 
@@ -586,18 +1276,205 @@ def admin_app():
 
     @app.get("/health")
     def health():
-        return {"ok": True, "numbers": len(USERS)}
+        return {"ok": True, "numbers": len(USERS.refresh())}
+
+    @app.post("/incoming")
+    def incoming(body: dict, x_admin_key: str = Header(default="")):
+        """The backend's WhatsApp webhook: is this one of ours? Then we answer it."""
+        check(x_admin_key)
+        if (body or {}).get("event") == "jobs_added":  # the backend: new jobs in their list
+            # now: the search run is over (send in a moment); else wait for a quiet spell
+            urls = [str(u) for u in (body.get("job_urls") or []) if u][:10] or None
+            return {"handled": jobs_added(str(body.get("uid") or "").strip(), 5 if body.get("now") else None, urls)}
+        if (body or {}).get("event") == "opted_in":  # the app's WhatsApp yes (backend /whatsapp/opt-in)
+            return {"handled": True, **opted_in(re.sub(r"\D", "", str(body.get("phone") or "")),
+                                                str(body.get("uid") or "").strip(), str(body.get("name") or ""))}
+        if (body or {}).get("event") == "permissions":  # the admin's Clients & numbers
+            return {"handled": True, "permissions": permissions()}
+        if (body or {}).get("event") == "ask_permission":  # the admin's button
+            USERS.refresh()
+            uid = str(body.get("uid") or "").strip()
+            phone = re.sub(r"\D", "", str(body.get("phone") or "")) or _phone_for(uid) or ""
+            return {"handled": True, **ask_permission(phone, uid, str(body.get("name") or ""))}
+        phone = re.sub(r"\D", "", str((body or {}).get("phone") or ""))
+        USERS.refresh()
+        if phone not in USERS and len(phone) >= 8:
+            st = load_state(phone)
+            if st.get("consent_asked") and st.get("uid") and not st.get("paused_hard"):
+                with LOCKS.setdefault(phone, threading.Lock()):
+                    st = load_state(phone)
+                    text = str((body or {}).get("text") or "").strip()
+                    mid = str((body or {}).get("id") or "")
+                    seen = st.setdefault("seen_ids", [])
+                    if mid and mid in seen:
+                        return {"handled": True}  # 2chat sent the same message twice
+                    if mid:
+                        seen.append(mid)
+                        del seen[:-200]
+                    st.setdefault("transcript", []).append({"at": now().isoformat(), "from": "user", "text": text})
+                    save_state(phone, st)
+                    if text and _consent_reply(phone, st, text):
+                        return {"handled": True}
+        if phone not in USERS or load_state(phone).get("paused_hard"):
+            return {"handled": False}
+        take_message(phone, str((body or {}).get("text") or ""), str((body or {}).get("id") or ""))
+        return {"handled": True}
+
+    @app.get("/users")
+    def users(x_admin_key: str = Header(default="")):
+        check(x_admin_key)
+        try:
+            saved = json.loads((STATE_DIR / "users.json").read_text())
+        except (OSError, ValueError):
+            saved = {}
+        for p, uid in ENV_USERS.items():
+            saved.setdefault(p, {"uid": uid, "on": True, "fixed": True})
+        return {"users": saved, "budget": budget(), "caps": {"claude_usd": DAILY_CLAUDE_USD, "tests": DAILY_TESTS_ALL, "scans": DAILY_SCANS_ALL}}
+
+    @app.put("/users")
+    def set_user_ep(body: dict, x_admin_key: str = Header(default="")):
+        """Turns the agent on or off for one client."""
+        check(x_admin_key)
+        phone = re.sub(r"\D", "", str((body or {}).get("phone") or ""))
+        uid = str((body or {}).get("uid") or "").strip()
+        if len(phone) < 8 or not uid:
+            raise HTTPException(status_code=422, detail="Need their WhatsApp number and user id")
+        return {"user": set_user(phone, uid, (body or {}).get("on"), (body or {}).get("name"), (body or {}).get("who") or "admin")}
+
+    @app.post("/chats/{phone}/ask_permission")
+    def ask_permission_ep(phone: str, x_admin_key: str = Header(default="")):
+        check(x_admin_key)
+        USERS.refresh()
+        out = ask_permission(re.sub(r"\D", "", phone))
+        if out.get("error"):
+            raise HTTPException(status_code=422, detail=out["error"])
+        return out
+
+    @app.post("/chats/{phone}/start")
+    def start_chat(phone: str, body: dict, x_admin_key: str = Header(default="")):
+        """Sends an opening message as the agent; it then carries on the conversation."""
+        check(x_admin_key)
+        phone = re.sub(r"\D", "", phone)
+        text = str((body or {}).get("text") or "").strip()
+        context = str((body or {}).get("context") or "").strip()[:4000]
+        USERS.refresh()
+        if phone not in USERS or not text:
+            raise HTTPException(status_code=422, detail="Turn the agent on for them first, and write the message")
+        lock = LOCKS.setdefault(phone, threading.Lock())
+        with lock:
+            s = load_state(phone)
+            s.update({"phone": phone, "uid": USERS[phone], "paused": False})
+            s.setdefault("last_in_at", now().strftime("%Y-%m-%dT%H:%M:%S"))
+            ok = send(phone, s, text)
+            s = load_state(phone)
+            msgs = s.setdefault("messages", [])
+            intro = "(From the Jobbyo team, not from the client: we opened the conversation with the message below."
+            msgs.append({"role": "user", "content": intro + (f" Context: {context}" if context else "") + ")"})
+            msgs.append({"role": "assistant", "content": text})
+            save_state(phone, s)
+        return {"sent": ok}
 
     @app.get("/chats")
     def chats(x_admin_key: str = Header(default="")):
         check(x_admin_key)
         out = []
-        for phone in USERS:
+        for phone in USERS.refresh():
             s = load_state(phone)
-            out.append({"phone": phone, "uid": USERS[phone], "paused": bool(s.get("paused")), "handoff": s.get("handoff"),
-                        "usage": s.get("usage"), "saved_changes": s.get("saved_changes", [])[-5:],
-                        "transcript": s.get("transcript", [])[-40:]})
+            last = (s.get("transcript") or [{}])[-1]
+            out.append({"phone": phone, "uid": USERS[phone], "paused": bool(s.get("paused")), "consent": s.get("consent") or ("waiting" if s.get("consent_asked") else ("yes" if allowed(s) else "")), "handoff": s.get("handoff"),
+                        "usage": s.get("usage"), "saved_changes": s.get("saved_changes", [])[-10:],
+                        "last_at": last.get("at"), "last_test_at": (s.get("last_test") or {}).get("at"),
+                        "notes": s.get("notes", []), "busy": LOCKS.get(phone).locked() if LOCKS.get(phone) else False,
+                        "last_test": {k: (v[:15] if isinstance(v, list) else v) for k, v in (s.get("last_test") or {}).items()},
+                        "transcript": s.get("transcript", [])[-150:]})
+        out.sort(key=lambda c: c.get("last_at") or "", reverse=True)
         return {"chats": out}
+
+    ACTIONS = {
+        "scan": "Run a fresh market scan for them and explain what you find, with numbers and your one main suggestion.",
+        "test": "Run a test search with their settings as they are now, and share what it finds and some it turned down.",
+        "checkin": "Check in with them: a short, friendly message about how their search is going and one question to move it forward.",
+        "jobs": "Send them their jobs waiting for approval (get_jobs): a numbered list, each with *Title* - Company (place), a one-line summary of why it fits and the link. Then tell them they can reply here, e.g. *yes 1 3* to apply or *skip 2* with why, or approve in the app.",
+    }
+
+    @app.post("/chats/{phone}/act")
+    def team_action(phone: str, body: dict, x_admin_key: str = Header(default="")):
+        """The team asks the agent to do something now; it talks to them as usual."""
+        check(x_admin_key)
+        phone = re.sub(r"\D", "", phone)
+        action = str((body or {}).get("action") or "")
+        extra = str((body or {}).get("text") or "").strip()[:800]
+        if phone not in USERS or (action not in ACTIONS and not (action == "custom" and extra)):
+            raise HTTPException(status_code=422, detail="Unknown number or action")
+        lock = LOCKS.setdefault(phone, threading.Lock())
+        if not lock.acquire(blocking=False):
+            raise HTTPException(status_code=409, detail="The agent is busy with them right now. Try again in a minute.")
+
+        def go():
+            try:
+                s = load_state(phone)
+                s["phone"], s["uid"] = phone, USERS[phone]
+                s["paused"] = False
+                s.pop("handoff", None)
+                s.setdefault("transcript", []).append({"at": now().isoformat(), "from": "tool", "tool": "team_action",
+                                                       "text": json.dumps({"action": action, "text": extra})})
+                save_state(phone, s)
+                ask = ACTIONS.get(action, "") + (f" Team's instruction: {extra}" if extra else "")
+                run_turn(phone, USERS[phone], s, f"(From the Jobbyo team, not from the client. Do this now: {ask.strip()})")
+            except Exception as e:
+                log(f"team action failed: {e}")
+            finally:
+                lock.release()
+
+        threading.Thread(target=go, daemon=True).start()
+        return {"started": True}
+
+    @app.get("/notes/{uid}")
+    def notes_for(uid: str, x_admin_key: str = Header(default="")):
+        """Their chat notes, for the job search's AI review (send_jobbyo._whatsapp_notes)."""
+        check(x_admin_key)
+        phone = _phone_for(uid)
+        if not phone:  # asked for permission but the agent isn't on: look in the chats
+            phone = next((f.stem for f in STATE_DIR.glob("*.json") if f.stem.isdigit() and load_state(f.stem).get("uid") == uid), None)
+        return {"notes": [n["text"] for n in (load_state(phone).get("notes") or []) if n.get("text")] if phone else []}
+
+    @app.put("/chats/{phone}/notes")
+    def team_notes(phone: str, body: dict, x_admin_key: str = Header(default="")):
+        """Replaces their profile notes (the team can edit or remove what the agent saved)."""
+        check(x_admin_key)
+        phone = re.sub(r"\D", "", phone)
+        if phone not in USERS:
+            raise HTTPException(status_code=404, detail="Not found")
+        s = load_state(phone)
+        old = {n["text"]: n for n in s.get("notes", [])}
+        notes = []
+        for t in (body or {}).get("notes") or []:
+            t = str(t).strip()[:300]
+            if t:
+                notes.append(old.get(t) or {"text": t, "by": str((body or {}).get("who") or "team")[:40], "at": now().isoformat()})
+        s["notes"] = notes
+        s["notes_version"] = s.get("notes_version", 0) + 1
+        save_state(phone, s)
+        return {"notes": notes}
+
+    @app.post("/chats/{phone}/send")
+    def team_send(phone: str, body: dict, x_admin_key: str = Header(default="")):
+        """A person from the team writes; the agent stays quiet until resumed."""
+        check(x_admin_key)
+        phone = re.sub(r"\D", "", phone)
+        text = str((body or {}).get("text") or "").strip()
+        if phone not in USERS or not text:
+            raise HTTPException(status_code=422, detail="Unknown number or empty message")
+        s = load_state(phone)
+        s["paused"] = True
+        s["phone"] = phone
+        ok = send(phone, s, text)
+        s = load_state(phone)
+        if s.get("transcript") and s["transcript"][-1].get("text") == text:
+            s["transcript"][-1]["from"] = "team"
+            s["transcript"][-1]["by"] = str((body or {}).get("who") or "team")[:40]
+        save_state(phone, s)
+        return {"sent": ok, "paused": True}
 
     @app.post("/chats/{phone}/{action}")
     def toggle(phone: str, action: str, x_admin_key: str = Header(default="")):
@@ -607,6 +1484,8 @@ def admin_app():
             raise HTTPException(status_code=404, detail="Not found")
         s = load_state(phone)
         s["paused"] = action == "pause"
+        if action == "resume":
+            s.pop("handoff", None)
         save_state(phone, s)
         return {"paused": s["paused"]}
 
@@ -614,8 +1493,10 @@ def admin_app():
 
 
 if __name__ == "__main__":
-    if not (TWOCHAT_KEY and FROM_NUMBER and USERS):
-        raise SystemExit("Set TWOCHAT_API_KEY, TWOCHAT_FROM_NUMBER and WA_AGENT_USERS")
-    threading.Thread(target=poller, daemon=True).start()
+    if not (TWOCHAT_KEY and FROM_NUMBER):
+        raise SystemExit("Set TWOCHAT_API_KEY and TWOCHAT_FROM_NUMBER")
+    log(f"Ready: {len(USERS.refresh())} number(s), model {MODEL}, search {SEARCH_API} - messages come from the backend's webhook")
+    _resume_pending()
+    threading.Thread(target=morning_loop, daemon=True).start()
     import uvicorn
     uvicorn.run(admin_app(), host="0.0.0.0", port=8000, log_level="warning")
