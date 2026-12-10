@@ -2491,6 +2491,71 @@ async def admin_search_doctor_scan(uid: str, req: DoctorScan, background_tasks: 
     return {"accepted": True, "message": f"Scanning the market (max ${req.budget:.2f}). Takes 2-5 minutes."}
 
 
+# The WhatsApp agent (wa_agent.py, its own container) for the admin's WhatsApp page.
+WA_AGENT_URL = os.getenv("WA_AGENT_URL", "http://jobbyo-wa-agent:8000").rstrip("/")
+
+
+def _agent(method: str, path: str, **kw):
+    try:
+        r = requests.request(method, f"{WA_AGENT_URL}{path}", headers={"X-Admin-Key": ADMIN_API_KEY}, timeout=30, **kw)
+    except requests.RequestException:
+        raise HTTPException(status_code=503, detail="The WhatsApp agent isn't running.")
+    if r.status_code >= 400:
+        raise HTTPException(status_code=r.status_code, detail=(r.json() if r.headers.get("content-type", "").startswith("application/json") else {}).get("detail") or "Agent error")
+    return r.json()
+
+
+@app.get("/admin/agent/chats")
+async def admin_agent_chats():
+    return await asyncio.to_thread(_agent, "GET", "/chats")
+
+
+@app.post("/admin/agent/chats/{phone}/send")
+async def admin_agent_send(phone: str, body: dict):
+    return await asyncio.to_thread(_agent, "POST", f"/chats/{re.sub(r'[^0-9]', '', phone)}/send", json=body)
+
+
+@app.post("/admin/agent/incoming")
+async def admin_agent_incoming(body: dict):
+    """The backend's WhatsApp webhook asks: does the agent take this message? Never slow."""
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(_agent, "POST", "/incoming", json=body), timeout=3)
+    except Exception:
+        return {"handled": False}
+
+
+@app.get("/admin/agent/users")
+async def admin_agent_users():
+    return await asyncio.to_thread(_agent, "GET", "/users")
+
+
+@app.put("/admin/agent/users")
+async def admin_agent_user_set(body: dict):
+    return await asyncio.to_thread(_agent, "PUT", "/users", json=body)
+
+
+@app.post("/admin/agent/chats/{phone}/start")
+async def admin_agent_start(phone: str, body: dict):
+    return await asyncio.to_thread(_agent, "POST", f"/chats/{re.sub(r'[^0-9]', '', phone)}/start", json=body)
+
+
+@app.post("/admin/agent/chats/{phone}/act")
+async def admin_agent_act(phone: str, body: dict):
+    return await asyncio.to_thread(_agent, "POST", f"/chats/{re.sub(r'[^0-9]', '', phone)}/act", json=body)
+
+
+@app.put("/admin/agent/chats/{phone}/notes")
+async def admin_agent_notes(phone: str, body: dict):
+    return await asyncio.to_thread(_agent, "PUT", f"/chats/{re.sub(r'[^0-9]', '', phone)}/notes", json=body)
+
+
+@app.post("/admin/agent/chats/{phone}/{action}")
+async def admin_agent_toggle(phone: str, action: str):
+    if action not in ("pause", "resume"):
+        raise HTTPException(status_code=404, detail="Not found")
+    return await asyncio.to_thread(_agent, "POST", f"/chats/{re.sub(r'[^0-9]', '', phone)}/{action}")
+
+
 class PreviewRequest(BaseModel):
     prefs: dict = {}                 # merged into their jobPreferences for this test only
     options: dict = {}               # the run options (broader_titles, industries_rank_only, ...)
@@ -2595,6 +2660,206 @@ async def admin_search_user_docs(uid: str):
         "adaptations": adaptations,
         "first_match": {k: fm.get(k) for k in ("method", "stats", "copy", "emailed", "estimated_cost_usd")} if fm else None,
     }
+
+
+
+# ---------------------------------------------------------------------------
+# Admin: replace a user's persona. The persona and the user's search settings
+# must agree, so a new persona also proposes new settings. Preview shows both
+# changes; nothing is saved until a person confirms with apply.
+# ---------------------------------------------------------------------------
+
+PERSONA_TEXT_KEYS = ("career_hybrid", "transformation_story", "location_rules", "salary_rules")
+PERSONA_LIST_KEYS = ("target_titles", "best_fit_roles", "avoid_roles", "must_have_filters",
+                     "nice_to_have_filters", "search_keywords")
+PERSONA_HISTORY_DIR = RUN_LOG_DIR / "persona_history"
+
+_PERSONA_SETTINGS_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "jobTitles": {"type": "array", "items": {"type": "string"}},
+        "experienceLevel": {"type": "array", "items": {"type": "string", "enum": ["entry", "mid", "senior", "lead", "executive"]}},
+        "locationTypes": {"type": "array", "items": {"type": "string", "enum": ["remote", "hybrid", "onsite"]}},
+        "places": {"type": "array", "items": {"type": "string"}},
+        "minimumAcceptableSalary": {"type": "string"},
+        "salaryCurrency": {"type": "string"},
+        "fullTime": {"type": "boolean"},
+        "partTime": {"type": "boolean"},
+        "contract": {"type": "boolean"},
+        "internship": {"type": "boolean"},
+        "industries": {"type": "array", "items": {"type": "string"}},
+        "excludedCompanies": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["jobTitles", "experienceLevel", "locationTypes", "places", "minimumAcceptableSalary",
+                 "salaryCurrency", "fullTime", "partTime", "contract", "internship", "industries",
+                 "excludedCompanies"],
+    "additionalProperties": False,
+}
+
+# what the admin sees in the diff: label -> how to read it from jobPreferences
+_SETTINGS_VIEW = (
+    ("Job titles", lambda p: p.get("jobTitles") or []),
+    ("Level", lambda p: p.get("experienceLevel") or []),
+    ("Work type", lambda p: (p.get("location") or {}).get("type") or []),
+    ("Places", lambda p: (p.get("location") or {}).get("places") or []),
+    ("Minimum salary", lambda p: " ".join(x for x in (str(p.get("minimumAcceptableSalary") or ""),
+                                                      str((p.get("salaryRange") or {}).get("currency") or "")) if x)),
+    ("Job types", lambda p: [k for k, v in (p.get("preferredJobTypes") or {}).items() if v]),
+    ("Industries", lambda p: (p.get("companyPreferences") or {}).get("industries") or []),
+    ("Excluded companies", lambda p: (p.get("companyPreferences") or {}).get("excludedCompanies") or []),
+)
+
+
+def _check_persona(persona) -> dict:
+    if not isinstance(persona, dict):
+        raise HTTPException(status_code=422, detail="The persona must be a JSON object.")
+    missing = [k for k in PERSONA_TEXT_KEYS + PERSONA_LIST_KEYS if k not in persona]
+    if missing:
+        raise HTTPException(status_code=422, detail="Missing: " + ", ".join(missing))
+    for k in PERSONA_TEXT_KEYS:
+        if not isinstance(persona[k], str) or not persona[k].strip():
+            raise HTTPException(status_code=422, detail=f"{k} must be text.")
+    for k in PERSONA_LIST_KEYS:
+        v = persona[k]
+        if not isinstance(v, list) or not v or not all(isinstance(x, str) and x.strip() for x in v):
+            raise HTTPException(status_code=422, detail=f"{k} must be a list of text.")
+    return persona
+
+
+def _settings_from_persona(persona: dict, prefs: dict) -> dict:
+    """The user's jobPreferences with what the new persona says. Anything the
+    persona doesn't speak about keeps its current value."""
+    import send_jobbyo
+    current = {label: get(prefs) for label, get in _SETTINGS_VIEW}
+    prompt = f"""
+You update a job seeker's search settings so they match their new persona.
+The persona is the source of truth. When the persona says nothing about a
+setting, return the current value unchanged.
+
+- jobTitles: the persona's target_titles, exactly as written.
+- experienceLevel: from the titles and avoid_roles (e.g. "mid" when senior roles are avoided).
+- locationTypes / places: from location_rules. "Fully remote only" -> ["remote"]. Places are
+  countries/cities the person can work from or for; drop places the persona excludes.
+- minimumAcceptableSalary: digits only (e.g. "140000"), salaryCurrency like "USD".
+- fullTime/partTime/contract/internship: from salary_rules and must_have_filters.
+- industries: short industry names from the persona (e.g. "Financial Services", "Fintech").
+- excludedCompanies: every company the persona says to exclude, plus current ones unless the persona drops them.
+
+CURRENT SETTINGS:
+{json.dumps(current, indent=2, default=str)}
+
+NEW PERSONA:
+{json.dumps(persona, indent=2)}
+"""
+    resp = send_jobbyo.responses_create(
+        model=send_jobbyo.REVIEW_MODEL, input=prompt,
+        text={"format": {"type": "json_schema", "name": "persona_settings", "schema": _PERSONA_SETTINGS_SCHEMA, "strict": True}},
+    )
+    s = json.loads(resp.output_text)
+    new = json.loads(json.dumps(prefs, default=str))  # deep copy; every other field stays
+    new["jobTitles"] = [t.strip() for t in s["jobTitles"] if t.strip()][:40]
+    new["experienceLevel"] = s["experienceLevel"]
+    new["location"] = {**(new.get("location") or {}), "type": s["locationTypes"], "places": s["places"]}
+    if s["minimumAcceptableSalary"].strip():
+        new["minimumAcceptableSalary"] = re.sub(r"\D", "", s["minimumAcceptableSalary"])
+    if s["salaryCurrency"].strip():
+        new["salaryRange"] = {**(new.get("salaryRange") or {}), "currency": s["salaryCurrency"].strip().upper()}
+    new["preferredJobTypes"] = {**(new.get("preferredJobTypes") or {}), "full_time": s["fullTime"],
+                                "part_time": s["partTime"], "contract": s["contract"], "internship": s["internship"]}
+    new["companyPreferences"] = {**(new.get("companyPreferences") or {}), "industries": s["industries"],
+                                 "excludedCompanies": s["excludedCompanies"]}
+    return new
+
+
+def _settings_changes(old: dict, new: dict) -> list:
+    out = []
+    for label, get in _SETTINGS_VIEW:
+        a, b = get(old), get(new)
+        if a != b:
+            out.append({"field": label, "before": a, "after": b})
+    return out
+
+
+class PersonaReplace(BaseModel):
+    persona: dict
+    settings: Optional[dict] = None   # the jobPreferences the admin confirmed (from preview)
+    notify: bool = False
+    message: str = ""
+    who: str = "admin"
+
+
+def _user_bits(uid: str):
+    import send_jobbyo
+    automation = send_jobbyo.get_user_automation(uid) or {}
+    if not automation:
+        raise HTTPException(status_code=404, detail="No automation for this user.")
+    profile = send_jobbyo.get_user_profile(uid) or {}
+    return automation, profile, send_jobbyo.extract_job_preferences(automation)
+
+
+@app.post("/admin/search/users/{uid}/persona/preview")
+async def admin_persona_preview(uid: str, req: PersonaReplace):
+    """What replacing the persona would change: persona fields and settings. Saves nothing."""
+    uid = _safe_uid(uid)
+    persona = _check_persona(req.persona)
+    automation, profile, prefs = await asyncio.to_thread(_user_bits, uid)
+    new_prefs = await asyncio.to_thread(_settings_from_persona, persona, prefs)
+    old_persona = _read_json(SCRIPT_DIR / "personas" / f"{uid}.json") or {}
+    first = (profile.get("displayName") or profile.get("firstName") or "").split(" ")[0]
+    return {
+        "persona_changes": [k for k in PERSONA_TEXT_KEYS + PERSONA_LIST_KEYS if old_persona.get(k) != persona.get(k)],
+        "settings_changes": _settings_changes(prefs, new_prefs),
+        "settings": new_prefs,
+        "email": profile.get("email") or "",
+        "name": profile.get("displayName") or "",
+        "message": (f"Hi {first or 'there'},\n\nWe've refreshed your job search profile, so the roles we find "
+                    "for you will match it from your next search. You can see it in your Search knowledge.\n\n"
+                    "Reply to this email if anything looks off.\n\nThe Jobbyo team"),
+    }
+
+
+@app.post("/admin/search/users/{uid}/persona/apply")
+async def admin_persona_apply(uid: str, req: PersonaReplace):
+    """Save the confirmed persona and settings. The old persona and search plan
+    are kept in run_logs/persona_history; the search plan is rebuilt on the next run."""
+    uid = _safe_uid(uid)
+    persona = _check_persona(req.persona)
+    if not isinstance(req.settings, dict) or not req.settings.get("jobTitles"):
+        raise HTTPException(status_code=422, detail="Preview first: no confirmed settings sent.")
+    automation, profile, _ = await asyncio.to_thread(_user_bits, uid)
+
+    # 1. settings first: if the backend refuses, nothing else changes
+    def save_settings():
+        return requests.patch(f"{BACKEND_BASE}/automations/users/{uid}", params={"who": f"{req.who[:40]}:persona"},
+                              json={"settings": {"jobPreferences": req.settings}}, timeout=30)
+    resp = await asyncio.to_thread(save_settings)
+    if not resp.ok:
+        raise HTTPException(status_code=502, detail=f"Settings not saved: {resp.text[:200]}")
+
+    # 2. persona (fields the new one doesn't have, like the coach notes, are kept)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    PERSONA_HISTORY_DIR.mkdir(parents=True, exist_ok=True)
+    persona_file = SCRIPT_DIR / "personas" / f"{uid}.json"
+    contract_file = SCRIPT_DIR / "search_contracts" / f"{uid}.json"
+    old = _read_json(persona_file) or {}
+    if persona_file.exists():
+        (PERSONA_HISTORY_DIR / f"{uid}_{stamp}_persona.json").write_text(persona_file.read_text())
+    persona_file.parent.mkdir(parents=True, exist_ok=True)
+    persona_file.write_text(json.dumps({**old, **persona}, indent=2))
+    # 3. the search plan was built from the old persona: set it aside so the next run rebuilds it
+    if contract_file.exists():
+        contract_file.rename(PERSONA_HISTORY_DIR / f"{uid}_{stamp}_search_contract.json")
+
+    notified = False
+    if req.notify and profile.get("email") and req.message.strip():
+        def send():
+            return requests.post(f"{BACKEND_BASE}/api/pipeline/send-email", json={
+                "to_email": profile["email"], "to_name": profile.get("displayName") or "",
+                "subject": "Your job search profile was updated", "body": req.message.strip()}, timeout=30)
+        notified = (await asyncio.to_thread(send)).ok
+    (PERSONA_HISTORY_DIR / f"{uid}_{stamp}_log.json").write_text(json.dumps(
+        {"who": req.who, "at": stamp, "notified": notified, "settings": req.settings}, indent=2, default=str))
+    return {"saved": True, "notified": notified, "contract_rebuilt_next_run": True}
 
 
 # ---------------------------------------------------------------------------

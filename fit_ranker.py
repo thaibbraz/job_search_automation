@@ -259,6 +259,9 @@ def outside_area(job: dict, cand: dict) -> str | None:
     return None
 
 
+SALARY_FLEX = float(os.getenv("SALARY_FLEX", "0.8"))
+
+
 def _company_key(name) -> str:
     return re.sub(r"[^a-z0-9]+", " ", str(name or "").lower()).strip()
 
@@ -274,7 +277,8 @@ def hard_reject_reason(job: dict, cand: dict) -> str | None:
     if company and seen >= cand.get("company_cap", 99):
         return f"already {seen} jobs from this company in 30 days"
     floor = cand.get("salary_floor")
-    if floor and f["salary_max"] and f["salary_max"] < floor:
+    # flexible: a job stays if its top salary reaches SALARY_FLEX (80%) of their minimum
+    if floor and f["salary_max"] and f["salary_max"] < floor * SALARY_FLEX:
         return f"salary below user's minimum"
 
     is_remote = f["type"] == "remote"

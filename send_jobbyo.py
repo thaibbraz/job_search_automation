@@ -129,6 +129,8 @@ EXCLUDED_USER_EMAILS = {
     "rosejhickman@gmail.com",
     "merrill.latta@gmail.com",  # removed by request
     "rahmanadnan763@gmail.com",  # Adnan - internal test account, not a customer
+    "erin@drivexnetwork.com",  # Erin Rosenblatt - removed by request (Nov 30)
+    "apraslickova@gmail.com",  # Aurelia Rahman - removed by request (Nov 30)
 }
 
 # Users whose automation is forced active regardless of its status flag.
@@ -158,7 +160,7 @@ JOBS_PER_BATCH = 30
 # - Round 1: up to 7 batches for every eligible user.
 # - Round 2: up to 4 additional batches only when Round 1 shows enough live/direct-source supply.
 FIRST_ROUND_BATCHES = 4
-SECOND_ROUND_BATCHES = 2
+SECOND_ROUND_BATCHES = 4
 MAX_ROUNDS_PER_USER = 3
 # 80% of TARGET_JOBS_PER_USER — below this, the minimum-viable round keeps
 # retrying instead of accepting a partial result.
@@ -226,6 +228,7 @@ HIRING_CAFE_LOCAL_SCORE_MIN = env_int("JOBBYO_LOCAL_SCORE_MIN", 0)
 # Location values the HC actor actually understands. Anything else makes it
 # return an empty dataset rather than an error, so it must be omitted.
 HIRING_CAFE_SUPPORTED_LOCATIONS = {"United States"}
+HC_RUN_MAX_SECONDS = int(os.getenv("JOBBYO_HC_RUN_MAX_SECONDS", "900"))  # longest we wait for one HC title
 ENABLE_HIRING_CAFE_PREFETCH = bool(APIFY_API_TOKEN)
 
 # fit_ranker.py: hard rules + CV-embedding ranking on the structured pool.
@@ -237,6 +240,12 @@ REVIEW_POOL_MIN = int(os.getenv("JOBBYO_REVIEW_POOL_MIN", "20") or 20)
 REVIEW_POOL_PER_NEEDED = int(os.getenv("JOBBYO_REVIEW_POOL_PER_NEEDED", "3") or 3)
 REVIEW_DESC_CHARS = int(os.getenv("JOBBYO_REVIEW_DESC_CHARS", "1600") or 1600)
 PREGRADE_DROP_CONFIDENCE = int(os.getenv("JOBBYO_PREGRADE_DROP_CONFIDENCE", "75") or 75)
+# When the reviewed pool runs out and the person still has fewer than
+# RESERVE_REFILL_UNDER jobs today, pull the next-best fit-ranked jobs (the ones
+# the fit stage cut for pool size) instead of stopping.
+RESERVE_REFILL_UNDER = int(os.getenv("JOBBYO_RESERVE_REFILL_UNDER", "5") or 5)
+RESERVE_REFILL_SIZE = int(os.getenv("JOBBYO_RESERVE_REFILL_SIZE", "25") or 25)
+RESERVE_MAX_REFILLS = int(os.getenv("JOBBYO_RESERVE_MAX_REFILLS", "2") or 2)
 
 JOBO_API_BASE = "https://connect.jobo.world"
 JOBO_API_KEY = os.getenv("JOBO_API_KEY", "")
@@ -264,6 +273,7 @@ ENABLE_JOBO_ATS_PREFETCH = bool(JOBO_API_KEY)
 # crawler instead of a fresh paid search.
 JFE_API_BASE = os.getenv("JOBBYO_JFE_API_BASE", "http://job-matching-api:80")
 JFE_MAX_ITEMS = env_int("JOBBYO_JFE_MAX_ITEMS", 30)
+JFE_LIKE_QUERIES = env_int("JOBBYO_JFE_LIKE_QUERIES", 3)  # "more like this" queries from approved jobs
 ENABLE_JFE_PREFETCH = env_truthy("JOBBYO_ENABLE_JFE_PREFETCH", False)
 # Conservative estimate of what fraction of JFE's raw candidates survive the
 # AI review gate, used to size how much HC/Jobo still need to fetch after
@@ -1607,6 +1617,13 @@ def looks_like_specific_company_job_url(url):
     return False
 
 
+def _folded_url(url):
+    """normalize_url without accents, case or punctuation - for matching URLs the AI echoes back."""
+    import unicodedata
+    folded = unicodedata.normalize("NFKD", urllib.parse.unquote(normalize_url(url) or ""))
+    return "~" + re.sub(r"[^a-z0-9]", "", folded.encode("ascii", "ignore").decode().lower())
+
+
 def normalize_url(url):
     if not url:
         return ""
@@ -1833,11 +1850,48 @@ def static_check(
     return True, "static_ok"
 
 
+_SMARTRECRUITERS_JOB = re.compile(r"smartrecruiters\.com/(?:oneclick-ui/company/)?([A-Za-z0-9_.-]+)/(?:publication/)?([0-9a-f-]{10,})", re.I)
+
+
+def smartrecruiters_check(url):
+    """SmartRecruiters job pages send bots to a 403 'oneclick' page and bare
+    /{company}/{id} links failed the job-page check, so ~65 live jobs a run
+    were dropped (2026-12-08). Their public API says whether a posting is open.
+    Returns (ok, reason), or None when the API can't tell."""
+    m = _SMARTRECRUITERS_JOB.search(url or "")
+    if not m or m.group(1).lower() in {"oneclick-ui", "company"}:
+        return None
+    _id = re.match(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|\d{10,}", m.group(2), re.I)
+    if not _id:
+        return None
+    company, posting = m.group(1), _id.group(0)
+    try:
+        r = requests.get(f"https://api.smartrecruiters.com/v1/companies/{company}/postings/{posting}", timeout=REMOTE_TIMEOUT_SECONDS)
+    except Exception:
+        return None
+    if r.status_code == 404:
+        return False, "404_not_found"
+    if not r.ok:
+        return None
+    try:
+        data = r.json()
+    except ValueError:
+        return None
+    if data.get("active") is False:
+        return False, "expired"
+    return True, "live_smartrecruiters_api"
+
+
 def remote_check(job):
     url = job["job_url"]
 
     if looks_like_dead_job_url(url):
         return False, "dead_job_url_pattern"
+
+    if "smartrecruiters.com" in (url or "").lower():
+        sr = smartrecruiters_check(url)
+        if sr is not None:
+            return sr
 
     headers = {
         "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/124 Safari/537.36",
@@ -1864,6 +1918,23 @@ def remote_check(job):
                 time.sleep(0.5)
                 continue
             return False, f"broken_or_timeout: {str(last_error)[:80]}"
+
+    # 429 = the careers site (mostly Workday) is limiting how fast we check, not a dead job.
+    # Wait and try again; if it still says 429, keep the job - the AI review still reads it.
+    for wait in (3, 8, 15):
+        if res.status_code != 429:
+            break
+        try:
+            wait = min(20, max(wait, int(res.headers.get("Retry-After") or 0)))
+        except ValueError:
+            pass
+        time.sleep(wait)
+        try:
+            res = requests.get(url, headers=headers, timeout=REMOTE_TIMEOUT_SECONDS, allow_redirects=True)
+        except Exception:
+            break
+    if res.status_code == 429:
+        return True, "live_unverified_429"
 
     if res.status_code == 404:
         return False, "404_not_found"
@@ -2331,6 +2402,22 @@ def build_link_failure_notes(rejected_jobs, limit=80):
         })
 
     return notes[-limit:]
+
+
+def removed_jobs(uid):
+    """Jobs taken off their list (by them or the team). Their records stay in the
+    history, marked removed, so a search never brings the same job back."""
+    try:
+        records = api_get(f"{automation_url(uid)}/jobs-v2?include_removed=true") or []
+    except Exception as e:
+        print(f"Removed jobs not checked (non-fatal): {e}")
+        return []
+    if isinstance(records, dict):
+        records = records.get("jobs") or records.get("records") or []
+    # also every job they already applied to or rejected: the list only keeps recent
+    # jobs, so an old one (Christilia's JLL, applied Sep 13) came back as new in Dec
+    return [normalize_job_record(r) for r in records if isinstance(r, dict) and looks_like_job_record(r)
+            and (r.get("removed") or str(r.get("status") or "").lower() in ("applied", "rejected"))]
 
 
 def existing_duplicate_sets(existing_jobs):
@@ -5030,18 +5117,43 @@ def review_and_filter_jobs(user_profile, automation, cv_text, persona, jobs, job
             })
         return [], rejected
 
-    reviews = review.get("reviews", [])
+    def _ct(x):  # company + title, folded: a second way to pair a review with its job
+        import unicodedata
+        t = unicodedata.normalize("NFKD", f"{x.get('company', '')}|{x.get('title', '')}").encode("ascii", "ignore").decode().lower()
+        return "#" + re.sub(r"[^a-z0-9|]", "", t)
+
     review_by_url = {}
 
-    for item in reviews:
-        review_by_url[normalize_url(item.get("job_url", ""))] = item
+    def _index(reviews):
+        for item in reviews:
+            review_by_url.setdefault(normalize_url(item.get("job_url", "")), item)
+            # accents/odd characters (é, ·) often come back written differently - match on folded forms too
+            review_by_url.setdefault(_folded_url(item.get("job_url", "")), item)
+            review_by_url.setdefault(_ct(item), item)
+
+    def _find(job):
+        return (review_by_url.get(normalize_url(job.get("job_url", "")))
+                or review_by_url.get(_folded_url(job.get("job_url", ""))) or review_by_url.get(_ct(job)))
+
+    reviews = review.get("reviews", [])
+    _index(reviews)
+    missing = [j for j in jobs if not _find(j)]
+    if missing:
+        # The model sometimes reviews only part of the batch (seen on the Claude fallback):
+        # ask once more for just the ones it skipped instead of dropping them.
+        print(f"AI review covered {len(jobs) - len(missing)}/{len(jobs)} jobs — reviewing the other {len(missing)} again")
+        try:
+            again = review_jobs_with_ai(user_profile=user_profile, automation=automation, cv_text=cv_text,
+                                        persona=persona, jobs=missing, minimum_viable_mode=minimum_viable_mode)
+            _index(again.get("reviews", []))
+        except Exception as e:
+            print(f"  second review failed: {str(e)[:150]}")
 
     approved = []
     rejected = []
 
     for job in jobs:
-        norm = normalize_url(job.get("job_url", ""))
-        item = review_by_url.get(norm)
+        item = _find(job)
 
         if not item:
             rejected.append({
@@ -6629,6 +6741,12 @@ def fetch_hiring_cafe_for_user(automation, search_contract, user_profile, avoid_
     # The Apify HC actor takes a single location string.
     location = os.getenv("JOBBYO_HC_LOCATION", "").strip() or (_locations[0] if _locations else "")  # a one-off override
     country = None if location in HIRING_CAFE_SUPPORTED_LOCATIONS else _hc_country([location] + list(_locations or []), automation)
+    # Remote-only and the US is one of their places: search the US (by far the biggest remote
+    # pool) instead of a small country that returns nothing (e.g. "Serbia" for a USA/Serbia/Europe remote candidate).
+    if (not os.getenv("JOBBYO_HC_LOCATION") and str(workplace_type).lower() == "remote"
+            and any(fit_ranker._country_of(str(p)) == "US" for p in list(_locations or [])
+                    + list((extract_job_preferences(automation).get("location") or {}).get("places") or []))):
+        location, country = "United States", None
     if NO_GPT_MODE:
         extra_keywords = extract_automation_job_titles(automation, limit=NOGPT_HIRING_CAFE_KEYWORDS)
         keywords = list(dict.fromkeys([k for k in extra_keywords + keywords if k]))[:NOGPT_HIRING_CAFE_KEYWORDS]
@@ -6649,45 +6767,71 @@ def fetch_hiring_cafe_for_user(automation, search_contract, user_profile, avoid_
     per_keyword_limit = max(8, base_limit // max(1, len(keywords))) if not NO_GPT_MODE else max(25, base_limit // max(1, len(keywords)))
     print(f"\nHiring.cafe prefetch  keywords={keywords!r}  location={(country[0] + ' (search link)') if country else location!r}  type={workplace_type}  maxItems/keyword={per_keyword_limit}")
 
-    raw_items_all = []
+    def _one(kw):
+        """One title (each call takes 1-3 minutes on Apify, so they run side by side)."""
+        actor_input = {"keyword": kw, "workplaceType": workplace_type, "maxItems": per_keyword_limit}
+        # The HC actor returns 0 results for any location it does not
+        # recognise — "Europe", "Spain", "United Kingdom" and
+        # "Nairobi, Kenya" all come back empty, while omitting the field
+        # returns results normally. Only send values known to work; other
+        # countries go through a hiring.cafe search link.
+        if location in HIRING_CAFE_SUPPORTED_LOCATIONS:
+            actor_input["location"] = location
+        elif country:
+            actor_input = {"startUrls": [{"url": _hc_search_url(kw, country)}], "maxItems": per_keyword_limit}
+        # Start the run, then wait for it: the run-sync endpoint gives up after 300s while the
+        # actor keeps running (and billing), so big searches came back as "Read timed out" with nothing.
+        api, tok = "https://api.apify.com/v2", {"token": APIFY_API_TOKEN}
+        try:
+            resp = requests.post(f"{api}/acts/{APIFY_HIRING_CAFE_ACTOR_ID}/runs", params={**tok, "waitForFinish": 60},
+                                 json=actor_input, timeout=90)
+            if resp.status_code >= 400:
+                # Not raise_for_status(): its message includes the URL, which carries the token.
+                return kw, None, f"HTTP {resp.status_code}: {resp.text[:300]}"
+            run = (resp.json() or {}).get("data") or {}
+            deadline = time.time() + HC_RUN_MAX_SECONDS
+            while run.get("status") in ("READY", "RUNNING") and time.time() < deadline:
+                r = requests.get(f"{api}/actor-runs/{run['id']}", params={**tok, "waitForFinish": 60}, timeout=90)
+                if r.status_code < 400:
+                    run = (r.json() or {}).get("data") or run
+            if run.get("status") in ("READY", "RUNNING"):
+                # still going: stop it so it stops billing, then keep what it found so far
+                requests.post(f"{api}/actor-runs/{run['id']}/abort", params=tok, timeout=30)
+            if not run.get("defaultDatasetId"):
+                return kw, None, f"run {run.get('status')}"
+            items = requests.get(f"{api}/datasets/{run['defaultDatasetId']}/items", params={**tok, "clean": 1, "format": "json"}, timeout=120)
+            if items.status_code >= 400:
+                return kw, None, f"HTTP {items.status_code}: {items.text[:300]}"
+            raw = items.json()
+            return kw, (raw if isinstance(raw, list) else None), (None if isinstance(raw, list) else f"unexpected {type(raw).__name__}")
+        except Exception as e:
+            return kw, None, str(e)
+
+    # "Groundwater Operator (Co-op / Part-Time)" finds nothing on HC; "Groundwater Operator" does.
+    keywords = list(dict.fromkeys(
+        k for k in (re.sub(r"\s+", " ", re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", str(kw))).strip(" -–,/") for kw in keywords) if k))
+
+    # The budget is reserved before the calls start, so parallel calls can't overspend it.
+    planned, reserved = [], 0.0
     for kw in keywords:
         left = hc_budget_left()
-        if left is not None and left < per_keyword_limit * COST_PER_HC_RESULT:
+        if left is not None and left - reserved < per_keyword_limit * COST_PER_HC_RESULT:
             print(f"Hiring.cafe: budget reached (${_HC_SPENT_USD:.2f} of ${HC_BUDGET_USD:.2f}) — no more HC calls")
             break
-        try:
-            actor_input = {"keyword": kw, "workplaceType": workplace_type, "maxItems": per_keyword_limit}
-            # The HC actor returns 0 results for any location it does not
-            # recognise — "Europe", "Spain", "United Kingdom" and
-            # "Nairobi, Kenya" all come back empty, while omitting the field
-            # returns results normally. Only send values known to work and let
-            # our own location policy filter the rest downstream.
-            if location in HIRING_CAFE_SUPPORTED_LOCATIONS:
-                actor_input["location"] = location
-            elif country:
-                actor_input = {"startUrls": [{"url": _hc_search_url(kw, country)}], "maxItems": per_keyword_limit}
+        reserved += per_keyword_limit * COST_PER_HC_RESULT
+        planned.append(kw)
 
-            resp = requests.post(
-                f"https://api.apify.com/v2/acts/{APIFY_HIRING_CAFE_ACTOR_ID}/run-sync-get-dataset-items",
-                params={"token": APIFY_API_TOKEN},
-                json=actor_input,
-                timeout=180,
-            )
-            if resp.status_code >= 400:
-                # Don't raise_for_status(): its message includes the request
-                # URL, which carries the Apify token as a query param.
-                _HC_LAST_ERROR = f"HTTP {resp.status_code}: {resp.text[:300]}"
-                print(f"Hiring.cafe API error for keyword={kw!r}: {_HC_LAST_ERROR}")
+    raw_items_all = []
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=min(6, max(1, len(planned)))) as pool:
+        for kw, raw_items, err in pool.map(_one, planned):
+            if err:
+                _HC_LAST_ERROR = err
+                print(f"Hiring.cafe API error for keyword={kw!r}: {err}")
                 continue
-            raw_items = resp.json()
-            if isinstance(raw_items, list):
-                raw_items_all.extend(raw_items)
-                _HC_SPENT_USD += len(raw_items) * COST_PER_HC_RESULT
-                print(f"Hiring.cafe: keyword={kw!r} → {len(raw_items)} raw results (HC spent this run ${_HC_SPENT_USD:.2f})")
-            else:
-                print(f"Hiring.cafe: unexpected response type {type(raw_items).__name__} for keyword={kw!r}")
-        except Exception as e:
-            print(f"Hiring.cafe API error for keyword={kw!r}: {e}")
+            raw_items_all.extend(raw_items)
+            _HC_SPENT_USD += len(raw_items) * COST_PER_HC_RESULT
+            print(f"Hiring.cafe: keyword={kw!r} → {len(raw_items)} raw results (HC spent this run ${_HC_SPENT_USD:.2f})")
 
     raw_items = raw_items_all
     print(f"Hiring.cafe: {len(raw_items)} total raw results received")
@@ -7020,6 +7164,42 @@ def fetch_jfe_for_user(automation, search_contract, user_profile, avoid_urls, re
                 seen_ids.add(key)
                 raw_results.append(item)
         print(f"job-fit-engine: query={query!r} -> {len(results)} raw results")
+
+    # "More like this": jobs they approved or applied to (or liked at setup)
+    # as the query, so unusual roles find similar jobs, not just same-title ones.
+    try:
+        _liked = fit_ranker.taste_signals(extract_selected_jobs(automation), automation).get("liked") or []
+    except Exception:
+        _liked = []
+    _like_titles = set()
+    for _lj in _liked:
+        _lt = str(_lj.get("title") or "").strip()
+        if not _lt or _lt.lower() in _like_titles:
+            continue
+        _like_titles.add(_lt.lower())
+        _desc = re.sub(r"\s+", " ", str(_lj.get("description") or ""))[:300]
+        query = f"{_lt}. {_desc}{where}"
+        try:
+            resp = requests.post(
+                f"{JFE_API_BASE}/jobs/search",
+                params={"query": query, "search_type": "semantic", "max_results": max(10, limit // 3)},
+                timeout=30,
+            )
+            resp.raise_for_status()
+            results = resp.json().get("results", [])
+        except Exception as e:
+            print(f"job-fit-engine like-query failed (non-fatal): {e}")
+            continue
+        _new = 0
+        for item in results:
+            key = item.get("id") or (item.get("metadata") or {}).get("job_url")
+            if key not in seen_ids:
+                seen_ids.add(key)
+                raw_results.append(item)
+                _new += 1
+        print(f"job-fit-engine: more like {_lt!r} -> {len(results)} raw, {_new} new")
+        if len(_like_titles) >= JFE_LIKE_QUERIES:
+            break
     if not raw_results:
         return [], 0
     print(f"job-fit-engine: {len(raw_results)} raw results across {min(len(_chunks(titles, 3)), 5)} queries")
@@ -7045,12 +7225,21 @@ def fetch_jfe_for_user(automation, search_contract, user_profile, avoid_urls, re
             continue
         if co and co in blocked_cos:
             continue
+        # The crawler stores onsite/hybrid/remote; without it the fit stage
+        # couldn't tell an on-site job from a remote one, so remote-only users
+        # got on-site jobs that the AI then rejected.
+        _wt = str(m.get("workplace_type") or "").strip().lower().replace("_", "-")
+        if str(m.get("remote")).strip().lower() == "true":
+            _wt = "remote"
+        if _wt not in {"remote", "hybrid", "onsite", "on-site"}:
+            _wt = ""
         results.append({
             "job_url": job_url,
             "title": title,
             "company": company,
             "description": (m.get("job_full_text") or m.get("description") or "")[:3000],
             "location": m.get("location") or "",
+            "_hc_workplace_type": _wt,
             "source": "job_fit_engine",
             # Flat baseline like Jobo's -- the pool pre-grade AI review below
             # does the real quality assessment uniformly across every
@@ -7341,6 +7530,7 @@ def find_jobs_for_user(
     _LEARNED_REVIEW_CONTEXT[user_profile.get("uid")] = "\n\n".join(p for p in [
         feedback_learning.review_context(learned_notes, rejected_jobs_from_automation),
         team_corrections.review_context(user_profile.get("uid") or "") + os.getenv("JOBBYO_REVIEW_NOTE", ""),
+        _whatsapp_notes(user_profile.get("uid") or ""),
         calibration_preference_context(automation),
     ] if p)
     if learned_notes.get("rules") or learned_notes.get("blocked_companies"):
@@ -7383,7 +7573,7 @@ def find_jobs_for_user(
     search_contract = get_or_create_search_contract(uid, user_profile, automation, cv_text, persona)
     _contract_new = not _contract_existed
 
-    existing_urls, existing_company_titles = existing_duplicate_sets(existing_jobs)
+    existing_urls, existing_company_titles = existing_duplicate_sets(existing_jobs + removed_jobs(uid))
 
     print(f"Existing URL duplicate set: {len(existing_urls)}")
     print(f"Existing company/title duplicate set: {len(existing_company_titles)}")
@@ -7547,10 +7737,13 @@ def find_jobs_for_user(
 
     # 2. Hiring Cafe -- paid per result, so only when JFE + Jobo left the pool short.
     _hc_limit = _hc_override
-    _hc_pool_target = max(1, jobs_needed) * HC_SKIP_POOL_FACTOR
-    _hc_needed = len(hc_inventory) < _hc_pool_target
+    # Raw pool size says little: most pool jobs fail the link/fit checks
+    # (2026-12-08: ~8% of raw jobs got added), so HC was skipped for everyone.
+    # Now it runs whenever the person is still short; JOBBYO_HC_BUDGET_USD caps
+    # the spend per run.
+    _hc_needed = jobs_needed > 0
     if not _hc_needed:
-        print(f"Hiring.cafe skipped: pool already has {len(hc_inventory)} jobs (target {_hc_pool_target} for {jobs_needed} needed)")
+        print(f"Hiring.cafe skipped: nothing needed ({len(hc_inventory)} jobs in pool)")
     if ENABLE_HIRING_CAFE_PREFETCH and _hc_needed and not _skip_hc_jobo and round_mode in ("first_round", "second_round"):
         _hc_jobs, _hc_raw = fetch_hiring_cafe_for_user(
             automation=automation,
@@ -7570,6 +7763,8 @@ def find_jobs_for_user(
 
     # Experience-first fit: hard rules from the user's own settings, then
     # CV-embedding ranking -- only the best-fitting jobs reach the AI review.
+    _fit_reserve = []
+    _reserve_refills = 0
     if hc_inventory and ENABLE_FIT_STAGE:
         hc_inventory, _fit_rejected = fit_ranker.apply_fit_stage(
             hc_inventory,
@@ -7586,6 +7781,7 @@ def find_jobs_for_user(
             home_country=user_country(automation),
         )
         round_metrics["fit_rejected"] = round_metrics.get("fit_rejected", 0) + len(_fit_rejected)
+        _fit_reserve = [j for j, _r in _fit_rejected if str(_r).startswith("low CV fit")]
         if PREVIEW_OUT:
             _PREVIEW_RULE_REJECTS.extend(_fit_rejected[:40])
 
@@ -7708,6 +7904,13 @@ def find_jobs_for_user(
         ]
 
         # --- SOURCE JOBS: structured inventory first, OpenAI only when allowed ---
+        if (not hc_inventory and _fit_reserve and _reserve_refills < RESERVE_MAX_REFILLS
+                and current_total_estimate < RESERVE_REFILL_UNDER):
+            _reserve_refills += 1
+            hc_inventory = _fit_reserve[:RESERVE_REFILL_SIZE]
+            _fit_reserve = _fit_reserve[RESERVE_REFILL_SIZE:]
+            print(f"Pool refill {_reserve_refills}/{RESERVE_MAX_REFILLS}: only {current_total_estimate} jobs today — "
+                  f"adding next {len(hc_inventory)} best-fit jobs ({len(_fit_reserve)} left in reserve)")
         if hc_inventory:
             # Consume next slice of pre-fetched structured candidates.
             jobs = hc_inventory[:HIRING_CAFE_BATCH_SIZE]
@@ -7832,13 +8035,8 @@ def find_jobs_for_user(
             company_key = str(job.get("company", "")).strip().lower()
             company_key = re.sub(r"\s+", " ", company_key)
 
-            if company_key and company_key in batch_companies_seen:
-                reason = "duplicate_company_in_batch"
-                rejected_item = {**job, "reason": reason, "round_mode": round_mode, "batch": batch_number}
-                rejected_jobs.append(rejected_item)
-                print_skip(job, "STATIC", reason)
-                continue
-
+            # One job per company is now picked AFTER the link checks (see
+            # below), so a dead first listing doesn't hide a live sibling.
             if company_key:
                 batch_companies_seen.add(company_key)
                 seen_companies_round.add(company_key)
@@ -8124,6 +8322,21 @@ def find_jobs_for_user(
                 print(f"  Grade: {candidate_job['grade']}")
                 print(f"  URL: {candidate_job['job_url']}")
 
+        # One job per company per batch, chosen among jobs whose link works
+        # (highest grade wins).
+        _best_by_company = {}
+        _deduped_live = []
+        for _cj in sorted(live_jobs_for_review, key=lambda j: -(j.get("grade") or 0)):
+            _ck = re.sub(r"\s+", " ", str(_cj.get("company", "")).strip().lower())
+            if _ck and _ck in _best_by_company:
+                rejected_jobs.append({**_cj, "reason": "duplicate_company_in_batch", "round_mode": round_mode, "batch": batch_number})
+                print_skip(_cj, "COMPANY_DEDUP", "duplicate_company_in_batch")
+                continue
+            if _ck:
+                _best_by_company[_ck] = _cj
+            _deduped_live.append(_cj)
+        live_jobs_for_review = _deduped_live
+
         batch_remote_pass = len(live_jobs_for_review)
         print(f"\nLive jobs ready for review after batch {batch_number}: {batch_remote_pass}")
         round_metrics["live_jobs_count"] += batch_remote_pass
@@ -8178,7 +8391,7 @@ def find_jobs_for_user(
         approved_this_batch_count = 0
 
         if approved_jobs:
-            approved_jobs = assisted_sites_first(approved_jobs, keep_others=minimum_viable_mode)[:still_needed]
+            approved_jobs = assisted_sites_first(approved_jobs, keep_others=True)[:still_needed]  # Dec 7: our sites first, others only to fill what is still needed
 
             print_jobs_for_user(
                 user_profile,
@@ -8702,7 +8915,8 @@ def run_round(
             pending_today = count_jobs_today(existing_jobs, job_status)
 
             # with "find N more", TARGET_JOBS_PER_USER is what the last round aimed for
-            if pending_today >= (TARGET_JOBS_PER_USER if FIND_EXTRA_JOBS > 0 else daily_targets.for_user(uid)):
+            # "find N more" always searches - find_jobs_for_user aims for what they had + N
+            if FIND_EXTRA_JOBS <= 0 and pending_today >= daily_targets.for_user(uid):
                 print(f"SKIP: already has {pending_today} {job_status}/legacy jobs today.")
                 continue
 
@@ -9098,8 +9312,8 @@ def send_slack_run_report(results_by_uid, companies_added_by_ats=None):
             "avg_score": round(sum(user_grades) / len(user_grades)) if user_grades else None,
             "name": name,
             "email": email,
-            "jobs_found_today": jobs_found,
-            "jobs_target": TARGET_JOBS_PER_USER,
+            "jobs_found_today": max(pending, jobs_found),  # the day so far (earlier runs too), not just this run
+            "jobs_target": user_target,
             "location_preference": location_places,
             "search_keywords": keywords[:3],
             "daily_report_sent": True,
@@ -9431,6 +9645,41 @@ Environment alternatives:
         MAX_USERS_TO_PROCESS = None
 
 
+
+def _whatsapp_notes(uid):
+    """What this person told us on WhatsApp (the agent's and the team's notes on their
+    chat, wa_agent.py) - for every AI review of their jobs. Empty if none or unreachable."""
+    if not uid:
+        return ""
+    try:
+        r = requests.get(os.getenv("WA_AGENT_URL", "http://jobbyo-wa-agent:8000").rstrip("/") + f"/notes/{uid}",
+                         headers={"X-Admin-Key": os.getenv("JOBBYO_ADMIN_API_KEY", "")}, timeout=5)
+        notes = [str(n).strip() for n in ((r.json() or {}).get("notes") or []) if str(n).strip()] if r.ok else []
+    except Exception as e:
+        print(f"WhatsApp notes not loaded (non-fatal): {e}")
+        return ""
+    if not notes:
+        return ""
+    print(f"WhatsApp notes for {uid}: {len(notes)}")
+    return "\n".join(["WHAT THIS PERSON TOLD US ON WHATSAPP (notes from their chat with Jobbyo - follow them when judging fit):"]
+                     + [f"- {n[:300]}" for n in notes[-20:]])
+
+
+def _tell_whatsapp_agent(results_by_uid):
+    """The run is over (all rounds): the WhatsApp agent sends each user who got new
+    jobs one message with them. 0 jobs = nothing. Users not on WhatsApp are ignored there."""
+    url = os.getenv("WA_AGENT_URL", "http://jobbyo-wa-agent:8000").rstrip("/") + "/incoming"
+    key = os.getenv("JOBBYO_ADMIN_API_KEY", "")
+    for uid, r in results_by_uid.items():
+        if not r.get("jobs_added"):
+            continue
+        try:
+            requests.post(url, json={"event": "jobs_added", "uid": uid, "now": True},
+                          headers={"X-Admin-Key": key}, timeout=5)
+        except Exception as e:
+            print(f"WhatsApp agent not told about {uid}'s new jobs: {e}")
+
+
 def main():
     apply_cli_overrides()
     cleanup_old_run_logs()
@@ -9675,6 +9924,8 @@ def main():
 
     if not single_user_mode and not DRY_RUN:
         _save_empty_today([uid for uid, r in results_by_uid.items() if not r.get("jobs_added")])
+    if not DRY_RUN:
+        _tell_whatsapp_agent(results_by_uid)
     write_preview(all_results)
 
     # Company ingestion runs BEFORE the Slack report now (used to run after) so the

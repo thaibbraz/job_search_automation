@@ -888,11 +888,18 @@ def send_first_match_email(report, recipient=None):
     first = (report["facts"].get("name") or context["first_name"] or "there").split()[0]
     context["first_name"] = first
     n = len(report["kept"])
-    return bool(outreach.send_paid_welcome_email(
+    sent = bool(outreach.send_paid_welcome_email(
         context, "", pdf_bytes, recipient or report["email"],
         subject=f"{first}, your first {n} {'match' if n == 1 else 'matches'}",
         body_html=render_body_html(report, first),
     ))
+    if sent and (not recipient or recipient == report.get("email")):  # the real one, not a test send
+        try:
+            import one_on_one_nudges  # +24h reminder, +5d invite for a 1:1 with Adnan
+            one_on_one_nudges.schedule(report["uid"], report["email"], report["facts"].get("name") or "")
+        except Exception as e:
+            print(f"first_match: 1:1 reminders not scheduled (non-fatal): {e}")
+    return sent
 
 
 def main():
