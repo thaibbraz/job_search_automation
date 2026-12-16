@@ -97,7 +97,9 @@ def budget(add=None):
             b = {}
         day = now().strftime("%Y-%m-%d")
         if b.get("day") != day:
-            b = {"day": day, "claude": 0.0, "tests": 0, "scans": 0}
+            if b.get("day"):  # keep yesterday's totals: the daily spend history
+                _history_add(b)
+            b = {"day": day, "claude": 0.0, "tests": 0, "scans": 0, "calls": 0}
         for k, v in (add or {}).items():
             b[k] = b.get(k, 0) + v
         if add:
@@ -107,6 +109,26 @@ def budget(add=None):
 
 def now():
     return datetime.now(timezone.utc)
+
+
+def _history_add(day_totals):
+    """One line per day in budget_history.json (the last 400 days): Claude $, replies, tests, scans."""
+    path = STATE_DIR / "budget_history.json"
+    try:
+        hist = json.loads(path.read_text())
+    except (OSError, ValueError):
+        hist = []
+    hist = [h for h in hist if h.get("day") != day_totals.get("day")] + [day_totals]
+    path.write_text(json.dumps(hist[-400:], indent=0))
+    log(f"spend {day_totals.get('day')}: Claude ${day_totals.get('claude', 0):.2f}, {day_totals.get('calls', 0)} calls")
+
+
+def budget_history(days=30):
+    try:
+        hist = json.loads((STATE_DIR / "budget_history.json").read_text())
+    except (OSError, ValueError):
+        hist = []
+    return hist[-days:]
 
 
 # ── state ───────────────────────────────────────────────────────────────────
@@ -167,7 +189,32 @@ def send(phone, state, text):
     save_state(phone, state)
     if not ok:
         log(f"send to …{phone[-4:]} failed: {why}")
+        _send_failed_alert(phone, why)
     return ok
+
+
+_SEND_ALERT = {"at": 0.0}
+
+
+def _send_failed_alert(phone, why):
+    """#customer-success hears when WhatsApp messages stop going out (2chat out of
+    credits, key or number problem) - at most once an hour."""
+    hook = os.getenv("SLACK_WEBHOOK_URL_CUSTOMER_SUCCESS", "")
+    if not hook or time.time() - _SEND_ALERT["at"] < 3600:
+        return
+    _SEND_ALERT["at"] = time.time()
+    credits = " 402" in f" {why}" or "credit" in why.lower()
+    text = (":rotating_light: *WhatsApp messages aren't going out* - "
+            + ("2chat is out of API credits. Top up 2chat now; every message fails until then."
+               if credits else f"2chat refused a message to +{phone}: {why[:200]}")
+            + " (this alert repeats at most once an hour)")
+
+    def post():
+        try:
+            requests.post(hook, json={"text": text}, timeout=10)
+        except Exception as e:
+            log(f"send-failed alert not sent: {e}")
+    threading.Thread(target=post, daemon=True).start()
 
 
 # ── the search server and the backend ───────────────────────────────────────
@@ -296,6 +343,29 @@ TOOLS = [
                          "required": ["user_said"]},
     },
     {
+        "name": "add_job_link",
+        "description": "A job link they sent (one they found themselves): adds it to their Jobbyo list. apply=true when they "
+                       "asked Jobbyo to apply to it - then it's approved right away and Jobbyo starts the application, exactly "
+                       "as the app's Approve. Pass title and company when you know them. LinkedIn, Indeed and other job-board "
+                       "links can't be applied to: the tool says so - ask them for the company's own job page link.",
+        "input_schema": {"type": "object", "additionalProperties": False,
+                         "properties": {"job_url": {"type": "string"}, "apply": {"type": "boolean"},
+                                        "title": {"type": "string"}, "company": {"type": "string"},
+                                        "user_said": {"type": "string", "description": "Their own words"}},
+                         "required": ["job_url", "apply", "user_said"]},
+    },
+    {
+        "name": "undo_skip",
+        "description": "Brings back jobs they skipped by mistake (get_jobs which='all' shows them as skipped). apply=true "
+                       "when they want Jobbyo to apply to it now (approved, as the app's Approve); false puts it back "
+                       "waiting for their yes or no. Only jobs they clearly named.",
+        "input_schema": {"type": "object", "additionalProperties": False,
+                         "properties": {"job_urls": {"type": "array", "items": {"type": "string"}},
+                                        "apply": {"type": "boolean"},
+                                        "user_said": {"type": "string", "description": "Their own words"}},
+                         "required": ["job_urls", "apply", "user_said"]},
+    },
+    {
         "name": "remember",
         "description": "Saves a short fact about them for every future conversation and for the team: what they want or "
                        "don't want, languages, constraints, preferences (e.g. 'Speaks Spanish fluently', 'No agencies', "
@@ -326,6 +396,13 @@ What you do:
 job_details when they ask about one. They can approve or skip right here: "yes 1 3", "skip 2, too junior" -> decide_jobs, then confirm \
 in one line what you approved (Jobbyo applies now) and skipped. Approving starts a real application, so only what they clearly said.
 - Add jobs from a test search to their list (add_jobs) only when they ask for those jobs. They can also approve in the app ({APP_URL}).
+- A job link they found themselves and want Jobbyo to apply to -> add_job_link (apply=true when they asked to apply). \
+A LinkedIn/Indeed/board link: ask for the company's own job page link first; hand off only if they don't have one.
+- Skipped a job by mistake -> undo_skip (apply=true if they want it applied to now).
+- How Jobbyo applies: every job needs their yes first - there is no setting to apply without approval, and nothing is \
+ever sent without it. If they want "automatic" applying, explain that and offer the fastest way: reply "yes all" to each \
+list (or approve in the app). If they want to approve every job themselves, reassure them: that's already how it works. \
+Neither is a reason to hand off.
 
 How you write:
 - WhatsApp: short messages, plain sentences, *bold* for job titles only, at most one or two emoji. No headings, no markdown tables, no long lists.
@@ -540,6 +617,83 @@ def tool_add_jobs(uid, state, args):
     return {"added": added, "not_added": missing, "where": APP_URL}
 
 
+_BOARD_RE = re.compile(r"(^|\.)(linkedin\.com|indeed\.[a-z.]+|glassdoor\.[a-z.]+|ziprecruiter\.com|monster\.[a-z.]+"
+                       r"|infojobs\.net|welcometothejungle\.com|wellfound\.com|simplyhired\.com|google\.com)$", re.I)
+
+
+def _page_title(url):
+    """Title and company from the job page itself (og:title / <title>), best effort."""
+    try:
+        r = requests.get(url, timeout=15, headers={"User-Agent": "Mozilla/5.0"})
+        html = r.text[:300000]
+    except Exception:
+        return "", ""
+    import html as _html
+    def meta(prop):
+        m = re.search(r'<meta[^>]+(?:property|name)=["\']%s["\'][^>]+content=["\']([^"\']+)' % prop, html, re.I)
+        return _html.unescape(m.group(1)).strip() if m else ""
+    title = meta("og:title") or _html.unescape((re.search(r"<title[^>]*>([^<]+)", html, re.I) or [None, ""])[1]).strip()
+    return title[:150], meta("og:site_name")[:80]
+
+
+def tool_add_job_link(uid, state, args):
+    from urllib.parse import urlparse
+    url = str(args.get("job_url") or "").strip()
+    host = urlparse(url).netloc.lower().split(":")[0]
+    if not url.startswith("http") or not host:
+        return {"error": "That isn't a job link. Ask them for the full link to the job."}
+    if _BOARD_RE.search(host):
+        return {"error": "Job-board link (LinkedIn, Indeed...): Jobbyo applies on the company's own site. Ask them for "
+                         "the company's job page link (the 'Apply' button on the board usually leads there)."}
+    mine = {j["job_url"]: j for j in _their_jobs(uid)}
+    if url in mine:
+        j = mine[url]
+        if args.get("apply") and (j.get("status") or "") in AWAITING:
+            return tool_decide_jobs(uid, state, {"approve": [url], "user_said": args.get("user_said") or ""})
+        return {"already_in_their_list": _job_line(j), "status": _status(j, _applications(uid).get(url))}
+    found_title, site = _page_title(url)
+    title = str(args.get("title") or "").strip() or found_title or "Job"
+    company = str(args.get("company") or "").strip() or site
+    r = requests.post(f"{BACKEND}/automations/users/{uid}/selected-jobs", timeout=30, json={
+        "job_id": f"wa_{hashlib.sha1(url.encode()).hexdigest()[:12]}", "job_url": url, "title": title,
+        "company": company, "description": "Sent by the client on WhatsApp", "hand_picked": False})
+    if r.status_code >= 300:
+        return {"error": f"Couldn't add it ({r.status_code}). Hand off so the team adds it."}
+    state.setdefault("told_jobs", []).append(url)  # they sent it: no new-jobs message for it
+    state.setdefault("decisions", []).append({"at": now().isoformat(), "user_said": args.get("user_said"),
+                                              "added_link": url, "apply": bool(args.get("apply"))})
+    save_state(state["phone"], state)
+    log(f"…{state['phone'][-4:]} added their own job link (apply={bool(args.get('apply'))}): {url[:120]}")
+    out = {"added": _job_line({"title": title, "company": company})}
+    if args.get("apply"):
+        time.sleep(1)
+        out["apply"] = tool_decide_jobs(uid, state, {"approve": [url], "user_said": args.get("user_said") or ""})
+    else:
+        out["next"] = f"It's waiting for their yes in the list ({APP_URL}) - or they say yes here."
+    return out
+
+
+def tool_undo_skip(uid, state, args):
+    mine = {j["job_url"]: j for j in _their_jobs(uid)}
+    done = {"approved": [], "back_in_waiting": [], "not_changed": []}
+    status = "needs_review" if args.get("apply") else "pending"
+    for url in args.get("job_urls") or []:
+        j = mine.get(url)
+        if not j or (j.get("status") or "") != "rejected":
+            done["not_changed"].append({"job_url": url, "why": "not a skipped job" if j else "not one of their jobs"})
+            continue
+        r = requests.patch(f"{BACKEND}/automations/users/{uid}/jobs/status-by-id", json={"job_url": url, "status": status}, timeout=30)
+        if r.status_code < 300:
+            done["approved" if args.get("apply") else "back_in_waiting"].append(_job_line(j))
+        else:
+            done["not_changed"].append({"job_url": url, "why": f"save failed ({r.status_code})"})
+    state.setdefault("decisions", []).append({"at": now().isoformat(), "user_said": args.get("user_said"), "undo_skip": True,
+                                              **{k: v for k, v in done.items() if v}})
+    save_state(state["phone"], state)
+    log(f"…{state['phone'][-4:]} undid {len(done['approved']) + len(done['back_in_waiting'])} skip(s)")
+    return done
+
+
 def tool_remember(uid, state, args):
     note = str(args.get("note") or "").strip()[:300]
     if not note:
@@ -710,7 +864,7 @@ SLOW_TOOLS = {
 HANDLERS = {"get_status": tool_get_status, "scan_market": tool_scan_market, "test_search": tool_test_search,
             "save_changes": tool_save_changes, "add_jobs": tool_add_jobs, "hand_off": tool_hand_off,
             "remember": tool_remember, "get_jobs": tool_get_jobs, "job_details": tool_job_details,
-            "decide_jobs": tool_decide_jobs}
+            "decide_jobs": tool_decide_jobs, "add_job_link": tool_add_job_link, "undo_skip": tool_undo_skip}
 
 
 # ── the conversation ────────────────────────────────────────────────────────
@@ -772,7 +926,7 @@ def run_turn(phone, uid, state, text):
                 betas=["server-side-fallback-2026-07-01"], fallbacks="default",
             )
             u = resp.usage
-            budget({"claude": ((u.input_tokens + (u.cache_creation_input_tokens or 0) * 1.25) * PRICE_IN
+            budget({"calls": 1, "claude": ((u.input_tokens + (u.cache_creation_input_tokens or 0) * 1.25) * PRICE_IN
                                + (u.cache_read_input_tokens or 0) * PRICE_CACHE_READ + u.output_tokens * PRICE_OUT) / 1e6})
         except anthropic.APIStatusError as e:
             log(f"Claude error {e.status_code}: {e.message}")
@@ -1320,6 +1474,13 @@ def admin_app():
         take_message(phone, str((body or {}).get("text") or ""), str((body or {}).get("id") or ""))
         return {"handled": True}
 
+    @app.get("/spend")
+    def spend(days: int = 30, x_admin_key: str = Header(default="")):
+        """Claude spend per day (and today so far)."""
+        check(x_admin_key)
+        hist = budget_history(max(1, min(days, 400)))
+        return {"today": budget(), "days": hist, "total_usd": round(sum(h.get("claude", 0) for h in hist), 2)}
+
     @app.get("/users")
     def users(x_admin_key: str = Header(default="")):
         check(x_admin_key)
@@ -1329,7 +1490,7 @@ def admin_app():
             saved = {}
         for p, uid in ENV_USERS.items():
             saved.setdefault(p, {"uid": uid, "on": True, "fixed": True})
-        return {"users": saved, "budget": budget(), "caps": {"claude_usd": DAILY_CLAUDE_USD, "tests": DAILY_TESTS_ALL, "scans": DAILY_SCANS_ALL}}
+        return {"users": saved, "budget": budget(), "budget_history": budget_history(), "caps": {"claude_usd": DAILY_CLAUDE_USD, "tests": DAILY_TESTS_ALL, "scans": DAILY_SCANS_ALL}}
 
     @app.put("/users")
     def set_user_ep(body: dict, x_admin_key: str = Header(default="")):
