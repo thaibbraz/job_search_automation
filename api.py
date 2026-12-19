@@ -2612,7 +2612,8 @@ async def admin_search_preview_result(pid: str):
     return {"status": status, "result": result}
 
 
-OVERRIDE_FIELDS = {"industries_rank_only", "remote_ok_countries", "extra_titles", "review_note"}
+OVERRIDE_FIELDS = {"industries_rank_only", "remote_ok_countries", "extra_titles", "review_note", "hard_rules",
+                   "drop_learned_rules"}
 
 
 @app.get("/admin/search/users/{uid}/overrides")

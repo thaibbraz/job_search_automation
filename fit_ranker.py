@@ -108,12 +108,22 @@ def _norm(s) -> str:
     return re.sub(r"\s+", " ", str(s or "").strip().lower())
 
 
+_LOC_NOISE = re.compile(r"\b(fully|100%|remote|hybrid|on-?site|in-?office|work from home|wfh|only|based|anywhere in)\b|[()\[\]\-–—:]", re.I)
+
+
 def _country_of(text: str) -> str | None:
     t = _norm(text)
     if t in _COUNTRIES:
         return _COUNTRIES[t]
     if t in _US_STATES:
         return "US"
+    # "United States (Remote)", "Remote - Germany", "Sweden (Remote)": the country without the work-type words
+    bare = _norm(_LOC_NOISE.sub(" ", t))
+    if bare and bare != t:
+        if bare in _COUNTRIES:
+            return _COUNTRIES[bare]
+        if bare in _US_STATES:
+            return "US"
     return None
 
 
@@ -196,7 +206,7 @@ def job_facts(job: dict) -> dict:
 
     countries = {_country_of(c) or c for c in hc.get("countries") or []}
     if not countries:
-        for part in re.split(r"[,;/|]| or ", location):
+        for part in re.split(r"[,;/|()]| or ", location):
             c = _country_of(part)
             if c:
                 countries.add(c)
@@ -266,7 +276,40 @@ def _company_key(name) -> str:
     return re.sub(r"[^a-z0-9]+", " ", str(name or "").lower()).strip()
 
 
+# Rules the person confirmed (search overrides "hard_rules", saved by the WhatsApp agent
+# after they said yes): never broken, not even to fill the day's target.
+HARD_RULES = {}
+
+
+def user_rule_reason(job: dict) -> str | None:
+    r = HARD_RULES or {}
+    if not r:
+        return None
+    f = job_facts(job)
+    company = _company_key(job.get("company"))
+    if company and company in {_company_key(c) for c in r.get("blocked_companies") or []}:
+        return "company ruled out by the user"
+    title = _norm(job.get("title"))
+    for word in r.get("exclude_title_words") or []:
+        w = _norm(word)
+        if w and re.search(r"\b" + re.escape(w) + r"\b", title):
+            return f"title has '{word}', ruled out by the user"
+    where = (f["remote_countries"] or f["countries"]) if f["type"] == "remote" else f["countries"]
+    excluded = {str(c).upper() for c in r.get("exclude_countries") or []}
+    if where & excluded:
+        return f"in {','.join(sorted(where & excluded))}, ruled out by the user"
+    only = {str(c).upper() for c in r.get("only_countries") or []}
+    if only and where and not where & only:
+        return f"in {','.join(sorted(where))}, user wants only {','.join(sorted(only))}"
+    no_types = {str(t).lower().replace("on-site", "onsite") for t in r.get("exclude_work_types") or []}
+    if f["type"] and f["type"].replace("on-site", "onsite") in no_types:
+        return f"{f['type']} job, ruled out by the user"
+    return None
+
+
 def hard_reject_reason(job: dict, cand: dict) -> str | None:
+    if why := user_rule_reason(job):
+        return why
     f = job_facts(job)
 
     # Learned from the user's own rejections + excluded companies (feedback_learning.py).

@@ -42,6 +42,9 @@ FROM_NUMBER = os.getenv("TWOCHAT_FROM_NUMBER", "")
 # (free text only within 24h of their last message)
 TWOCHAT_PREFIX = "waba" if os.getenv("TWOCHAT_WABA", "1") == "1" else "whatsapp"
 SEARCH_API = os.getenv("WA_AGENT_SEARCH_API", "http://jobbyo-search:8000").rstrip("/")
+# Saved search changes go to the production search (the one that runs every day);
+# SEARCH_API (the test server) only does previews and scans.
+LIVE_SEARCH_API = os.getenv("WA_AGENT_LIVE_SEARCH_API", "http://jobbyo-search:8000").rstrip("/")
 ADMIN_KEY = os.getenv("JOBBYO_ADMIN_API_KEY", "")
 BACKEND = os.getenv("JOBBYO_BACKEND_URL", "https://fastapi-service-03-160893319817.europe-southwest1.run.app").rstrip("/")
 STATE_DIR = Path(os.getenv("WA_AGENT_STATE_DIR", str(Path(__file__).parent / "run_logs" / "wa_agent")))
@@ -219,8 +222,9 @@ def _send_failed_alert(phone, why):
 
 # ── the search server and the backend ───────────────────────────────────────
 
-def search_api(method, path, **kw):
-    r = requests.request(method, f"{SEARCH_API}{path}", headers={"X-Admin-Key": ADMIN_KEY}, timeout=60, **kw)
+def search_api(method, path, live=False, **kw):
+    base = LIVE_SEARCH_API if live else SEARCH_API
+    r = requests.request(method, f"{base}{path}", headers={"X-Admin-Key": ADMIN_KEY}, timeout=60, **kw)
     r.raise_for_status()
     return r.json()
 
@@ -330,6 +334,13 @@ TOOLS = [
                          "properties": {"job_url": {"type": "string"}}, "required": ["job_url"]},
     },
     {
+        "name": "compare_job",
+        "description": "Their profile (CV, search settings, notes) next to one job's full description, to answer "
+                       "'does this fit me?', 'compare it with my profile', 'what am I missing for it?'.",
+        "input_schema": {"type": "object", "additionalProperties": False,
+                         "properties": {"job_url": {"type": "string"}}, "required": ["job_url"]},
+    },
+    {
         "name": "decide_jobs",
         "description": "Approves or skips jobs waiting for their yes or no, exactly as the app's Approve and Skip buttons. "
                        "Approve = Jobbyo starts applying for them right away. ONLY the jobs they clearly named in this "
@@ -339,7 +350,9 @@ TOOLS = [
                          "properties": {"approve": {"type": "array", "items": {"type": "string"}, "description": "job_urls"},
                                         "skip": {"type": "array", "items": {"type": "string"}, "description": "job_urls"},
                                         "feedback": {"type": "string"},
-                                        "user_said": {"type": "string", "description": "Their own words"}},
+                                        "user_said": {"type": "string", "description": "Their own words"},
+                                        "they_insisted": {"type": "boolean", "description": "They confirmed a skip "
+                                                          "after you questioned it"}},
                          "required": ["user_said"]},
     },
     {
@@ -398,6 +411,12 @@ in one line what you approved (Jobbyo applies now) and skipped. Approving starts
 - Add jobs from a test search to their list (add_jobs) only when they ask for those jobs. They can also approve in the app ({APP_URL}).
 - A job link they found themselves and want Jobbyo to apply to -> add_job_link (apply=true when they asked to apply). \
 A LinkedIn/Indeed/board link: ask for the company's own job page link first; hand off only if they don't have one.
+- Questions about a job (salary, team, requirements, visa, what the role does) -> job_details: it reads the job page \
+when we don't have the description. Answer from it; if it doesn't say, say so honestly. A page that won't open usually \
+means the job closed: say so and offer to skip it.
+- "Does this fit me?" / "compare it with my profile" -> compare_job. Reply in 3-5 short lines: what matches (from their \
+CV), what's missing or a stretch (be specific, e.g. "asks 5+ years of Python, your CV shows 3"), and an honest verdict: \
+strong fit / worth a shot / long shot. Never claim anything their CV doesn't show.
 - Skipped a job by mistake -> undo_skip (apply=true if they want it applied to now).
 - How Jobbyo applies: every job needs their yes first - there is no setting to apply without approval, and nothing is \
 ever sent without it. If they want "automatic" applying, explain that and offer the fastest way: reply "yes all" to each \
@@ -424,7 +443,7 @@ def tool_get_status(uid, state, _):
     today = now().strftime("%Y-%m-%d")
     waiting = [j for j in jobs if (j.get("status") or "") in ("", "pending", "waiting_approval", "in_queue")]
     try:
-        overrides = search_api("GET", f"/admin/search/users/{uid}/overrides").get("overrides") or {}
+        overrides = search_api("GET", f"/admin/search/users/{uid}/overrides", live=True).get("overrides") or {}
     except Exception:
         overrides = {}
     scan = None
@@ -585,11 +604,11 @@ def tool_save_changes(uid, state, args):
     if changes.get("remote_ok_countries"):
         over["remote_ok_countries"] = changes["remote_ok_countries"]
     if changes.get("note"):
-        current = search_api("GET", f"/admin/search/users/{uid}/overrides").get("overrides") or {}
+        current = search_api("GET", f"/admin/search/users/{uid}/overrides", live=True).get("overrides") or {}
         over["review_note"] = " ".join(filter(None, [current.get("review_note"), changes["note"]]))[-1500:]
     if over:
         over["who"] = "whatsapp-agent"
-        search_api("PUT", f"/admin/search/users/{uid}/overrides", json=over)
+        search_api("PUT", f"/admin/search/users/{uid}/overrides", live=True, json=over)
         saved.append("how the search picks for them")
     state.setdefault("saved_changes", []).append({"at": now().isoformat(), "changes": changes, "user_said": args.get("user_said")})
     save_state(state["phone"], state)
@@ -825,10 +844,78 @@ def tool_job_details(uid, state, args):
     j = next((j for j in _their_jobs(uid) if j.get("job_url") == url), None)
     if not j:
         return {"error": "Not one of their jobs"}
+    text, source = _job_text(j)
     return {"title": j.get("title"), "company": j.get("company"), "place": j.get("location"),
             "match_score": j.get("grade"), "why_it_matches": j.get("reason"),
-            "description": (j.get("description") or "")[:4000], "status": _status(j, _applications(uid).get(url)),
-            "job_url": url}
+            "description": text[:6000] or "(no description: the job page didn't open - it may be closed)",
+            "description_from": source, "status": _status(j, _applications(uid).get(url)), "job_url": url}
+
+
+JOB_TEXTS = STATE_DIR / "job_texts"
+
+
+def _job_text(job):
+    """The job's description: what we stored, else the job page read through the
+    backend's job-description reader (cached here, so it's read once)."""
+    stored = (job.get("description") or "").strip()
+    if len(stored) > 300:
+        return stored[:6000], "stored"
+    url = job.get("job_url") or ""
+    cache = JOB_TEXTS / (hashlib.sha1(url.encode()).hexdigest()[:20] + ".txt")
+    try:
+        return cache.read_text()[:6000], "page"
+    except OSError:
+        pass
+    try:
+        r = requests.post(f"{BACKEND}/api/applications/job-description", json={"job_url": url}, timeout=90)
+        text = (r.json().get("markdown") or "").strip() if r.status_code < 300 else ""
+    except Exception as e:
+        log(f"job page not read ({url[:80]}): {e}")
+        text = ""
+    if len(text) < 200:
+        return stored, "page_unreadable"
+    JOB_TEXTS.mkdir(parents=True, exist_ok=True)
+    cache.write_text(text)
+    return text[:6000], "page"
+
+
+def _cv_brief(uid):
+    """Their CV, trimmed to what a fit comparison needs."""
+    r = requests.get(f"{BACKEND}/users/{uid}/cv", params={"format": "raw"}, timeout=30)
+    r.raise_for_status()
+    cv = r.json().get("cv_data") or {}
+    def short(x, n):
+        return str(x or "")[:n]
+    exps = [{"title": e.get("title") or e.get("position"), "company": e.get("company"),
+             "dates": " - ".join(filter(None, [short(e.get("start_date") or e.get("startDate"), 20),
+                                               short(e.get("end_date") or e.get("endDate") or "", 20)])),
+             "what": short(e.get("description") or e.get("summary"), 500)}
+            for e in (cv.get("experiences") or [])[:8] if isinstance(e, dict)]
+    edu = [{k: short(v, 120) for k, v in e.items() if k in ("degree", "field", "field_of_study", "school", "institution",
+                                                               "end_date", "endDate", "graduation_date")}
+           for e in (cv.get("education") or [])[:4] if isinstance(e, dict)]
+    return {"title": cv.get("professional_title"), "summary": short(cv.get("summary"), 800), "city": cv.get("city"),
+            "experience": exps, "education": edu, "skills": short(json.dumps(cv.get("skills"), ensure_ascii=False), 800),
+            "languages": short(json.dumps(cv.get("languages"), ensure_ascii=False), 300)}
+
+
+def tool_compare_job(uid, state, args):
+    url = args.get("job_url")
+    j = next((j for j in _their_jobs(uid) if j.get("job_url") == url), None)
+    if not j:
+        return {"error": "Not one of their jobs"}
+    text, source = _job_text(j)
+    try:
+        cv = _cv_brief(uid)
+    except Exception as e:
+        return {"error": f"Couldn't load their CV ({e}). Compare from their settings and notes only, and say so."}
+    prefs = current_prefs(get_automation(uid))
+    return {"job": {"title": j.get("title"), "company": j.get("company"), "place": j.get("location"),
+                    "match_score": j.get("grade"), "why_our_search_picked_it": j.get("reason"),
+                    "description": text or "(no description - the page didn't open; it may be closed)"},
+            "their_cv": cv, "their_notes": [n["text"] for n in state.get("notes") or []],
+            "their_search": {"titles": prefs.get("jobTitles"), "experience_level": prefs.get("experienceLevel"),
+                             "min_salary": prefs.get("minimumAcceptableSalary"), "currency": prefs.get("salaryCurrency")}}
 
 
 def tool_decide_jobs(uid, state, args):
@@ -864,7 +951,7 @@ SLOW_TOOLS = {
 HANDLERS = {"get_status": tool_get_status, "scan_market": tool_scan_market, "test_search": tool_test_search,
             "save_changes": tool_save_changes, "add_jobs": tool_add_jobs, "hand_off": tool_hand_off,
             "remember": tool_remember, "get_jobs": tool_get_jobs, "job_details": tool_job_details,
-            "decide_jobs": tool_decide_jobs, "add_job_link": tool_add_job_link, "undo_skip": tool_undo_skip}
+            "decide_jobs": tool_decide_jobs, "compare_job": tool_compare_job, "add_job_link": tool_add_job_link, "undo_skip": tool_undo_skip}
 
 
 # ── the conversation ────────────────────────────────────────────────────────
@@ -913,6 +1000,9 @@ def run_turn(phone, uid, state, text):
                         + "; ".join(n["text"] for n in state["notes"]) + ")"})
         state["notes_seen"] = state.get("notes_version")
     messages.append({"role": "user", "content": content})
+    pro = _PRO is not None and _PRO.is_pro(phone)  # the personal-agent layer (wa_pro.py), only for its numbers
+    system, tools = (SYSTEM + _PRO.PRO_PROMPT, [t for t in TOOLS if t["name"] != "save_changes"] + _PRO.PRO_TOOLS) \
+        if pro else (SYSTEM, TOOLS)  # pro: change_search (plan, their yes, then everywhere) replaces save_changes
     for _ in range(12):
         try:
             if budget()["claude"] >= DAILY_CLAUDE_USD:
@@ -921,7 +1011,7 @@ def run_turn(phone, uid, state, text):
                 tool_hand_off(uid, state, {"reason": "agent's daily budget reached"})
                 return
             resp = claude.beta.messages.create(
-                model=MODEL, max_tokens=16000, system=SYSTEM, tools=TOOLS, messages=messages,
+                model=MODEL, max_tokens=16000, system=system, tools=tools, messages=messages,
                 output_config={"effort": "medium"}, cache_control={"type": "ephemeral"},
                 betas=["server-side-fallback-2026-07-01"], fallbacks="default",
             )
@@ -939,7 +1029,7 @@ def run_turn(phone, uid, state, text):
             return
         messages.append({"role": "assistant", "content": _blocks(resp.content)})
         save_state(phone, state)
-        texts = [b.text for b in resp.content if b.type == "text" and b.text.strip()]
+        texts = [b.text for b in resp.content if b.type == "text" and b.text.strip() and b.text.strip().upper() != "SKIP"]
         if resp.stop_reason == "refusal":
             send(phone, state, "I can't help with that one, but someone from the team can. They'll reply here.")
             tool_hand_off(uid, state, {"reason": "model refusal"})
@@ -970,6 +1060,8 @@ def run_turn(phone, uid, state, text):
             return
     send(phone, state, "Let me look into this a bit more and get back to you.")
 
+
+_PRO = None  # wa_pro, installed at start
 
 INBOX = {}  # phone -> texts waiting for the next turn
 LOCKS = {}
@@ -1202,8 +1294,19 @@ def _send_new_jobs(uid, urls=None, morning=False):
             jobs = [j for j in waiting if j["job_url"] not in told and str(j.get("addedAt") or "")[:19] >= day]
         else:
             jobs = [j for j in waiting if j["job_url"] not in told and str(j.get("addedAt") or "")[:19] >= since]
-        if not jobs:
+        older = []
+        if morning:  # still waiting from earlier days (the last 2 weeks): a reminder line, or the whole message
+            fresh = {j["job_url"] for j in jobs}
+            two_weeks = (now() - timedelta(days=REMIND_DAYS)).isoformat()[:19]
+            older = [j for j in waiting if j["job_url"] not in fresh and str(j.get("addedAt") or "")[:19] >= two_weeks]
+        if not jobs and not older:
             return
+        if not jobs:
+            _send_reminder(phone, uid, state, older)
+            return
+        pro = _PRO is not None and _PRO.is_pro(phone)
+        if pro and not urls:
+            jobs = sorted(jobs, key=_PRO.grade, reverse=True)  # strongest first
         shown = jobs[:10] if (urls or morning) else jobs[:5]
         first = _first_name(phone)
         name = " " + first.capitalize() if first else ""
@@ -1212,12 +1315,18 @@ def _send_new_jobs(uid, urls=None, morning=False):
                                                   else "A new job today, waiting for your approval:")]
         else:
             lines = [f"Hi{name} 👋 " + (f"{len(jobs)} new jobs for you:" if len(jobs) > 1 else "A new job for you:")]
+        if pro:
+            lines.append(_PRO.tier_summary(shown))
         for n, j in enumerate(shown, 1):
-            lines.append(f"{n}. *{j.get('title') or 'Job'}*" + (f" - {j['company']}" if j.get("company") else "")
-                         + f"\n{j['job_url']}")
+            lines.append(f"{n}. " + (_PRO.tier_label(j) + " " if pro else "") + f"*{j.get('title') or 'Job'}*"
+                         + (f" - {j['company']}" if j.get("company") else "") + f"\n{j['job_url']}")
         if len(jobs) > len(shown):
             lines.append(f"+{len(jobs) - len(shown)} more in the app: {APP_URL}")
-        lines.append("Reply *yes 1 3* to apply or *skip 2*.")
+        if older:
+            lines.append(f"⏳ {len(older)} more from earlier {'are' if len(older) > 1 else 'is'} still waiting for your yes. "
+                         "Reply *show my jobs* to see them.")
+        lines.append("Reply *yes 1 3* to apply or *skip 2*." + (" And which one is your favourite? I'll bring more like it."
+                                                                 if pro else ""))
         text = "\n\n".join(lines)
         state["phone"], state["uid"] = phone, uid
         state["shown_jobs"] = [j["job_url"] for j in shown]
@@ -1235,6 +1344,42 @@ def _send_new_jobs(uid, urls=None, morning=False):
         log(f"new jobs for {uid} failed: {e}")
     finally:
         turn.release()
+
+
+REMIND_DAYS = int(os.getenv("WA_AGENT_REMIND_DAYS", "14"))
+
+
+def _send_reminder(phone, uid, state, older):
+    """No new jobs today, but some still wait for their yes: a short reminder with the oldest few."""
+    oldest = sorted(older, key=lambda j: str(j.get("addedAt") or ""))
+    days = 0
+    try:
+        days = (now() - datetime.fromisoformat(str(oldest[0].get("addedAt"))[:19]).replace(tzinfo=timezone.utc)).days
+    except ValueError:
+        pass
+    first = _first_name(phone)
+    name = " " + first.capitalize() if first else ""
+    pro = _PRO is not None and _PRO.is_pro(phone)
+    shown = sorted(oldest, key=_PRO.grade, reverse=True)[:5] if pro else oldest[:5]
+    lines = [f"Good morning{name} ☀️ {len(older)} job{'s are' if len(older) > 1 else ' is'} still waiting for your yes"
+             + (f" (the oldest from {days} days ago)" if days >= 2 else "") + ". Jobs close fast, so the sooner the better:"]
+    for n, j in enumerate(shown, 1):
+        lines.append(f"{n}. " + (_PRO.tier_label(j) + " " if pro else "") + f"*{j.get('title') or 'Job'}*"
+                     + (f" - {j['company']}" if j.get("company") else "") + f"\n{j['job_url']}")
+    if len(older) > len(shown):
+        lines.append(f"+{len(older) - len(shown)} more in the app: {APP_URL}")
+    lines.append("Reply *yes 1 3* to apply, *skip 2*, or ask me about any of them."
+                 + (" Which one do you like most? I'll bring more like it." if pro else ""))
+    text = "\n\n".join(lines)
+    state["phone"], state["uid"] = phone, uid
+    state["shown_jobs"] = [j["job_url"] for j in shown]
+    msgs = _repair(state.setdefault("messages", []))
+    msgs.append({"role": "user", "content": "(From Jobbyo, not from the client: the morning reminder of jobs still waiting for "
+                 "their approval. You sent them this list; these are their numbers 1-%d, job_urls in order: %s)"
+                 % (len(shown), json.dumps(state["shown_jobs"]))})
+    msgs.append({"role": "assistant", "content": text})
+    if send(phone, state, text):
+        log(f"…{phone[-4:]} reminded of {len(older)} waiting job(s)")
 
 
 # ── the morning message: everyone at the same time (08:30 Madrid time = CET/CEST) ──
@@ -1474,6 +1619,15 @@ def admin_app():
         take_message(phone, str((body or {}).get("text") or ""), str((body or {}).get("id") or ""))
         return {"handled": True}
 
+    @app.post("/pro/{phone}/check")
+    def pro_check(phone: str, force: str = "", dry: bool = True, x_admin_key: str = Header(default="")):
+        """The personal agent's look at one person now. dry=true (default): what it would write, nothing sent."""
+        check(x_admin_key)
+        phone = re.sub(r"\D", "", phone)
+        if _PRO is None or not _PRO.is_pro(phone):
+            raise HTTPException(status_code=404, detail="Not a pro number")
+        return _PRO.check(phone, force=force or None, dry=dry)
+
     @app.get("/spend")
     def spend(days: int = 30, x_admin_key: str = Header(default="")):
         """Claude spend per day (and today so far)."""
@@ -1659,5 +1813,11 @@ if __name__ == "__main__":
     log(f"Ready: {len(USERS.refresh())} number(s), model {MODEL}, search {SEARCH_API} - messages come from the backend's webhook")
     _resume_pending()
     threading.Thread(target=morning_loop, daemon=True).start()
+    import sys
+    import wa_pro
+    wa_pro.install(sys.modules[__name__])
+    _PRO = wa_pro
+    threading.Thread(target=wa_pro.proactive_loop, daemon=True).start()
+    log(f"personal agent on for {len(wa_pro.pro_phones())} number(s)")
     import uvicorn
     uvicorn.run(admin_app(), host="0.0.0.0", port=8000, log_level="warning")

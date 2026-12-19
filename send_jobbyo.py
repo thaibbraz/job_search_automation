@@ -2056,12 +2056,17 @@ def apply_user_overrides(uid):
     o = load_user_overrides(uid) if uid else {}
     fit_ranker.INDUSTRY_IS_HARD = _BASE_FIT[0] and not o.get("industries_rank_only")
     fit_ranker.REMOTE_OK_COUNTRIES = _BASE_FIT[1] | {str(c).upper() for c in o.get("remote_ok_countries") or []}
+    fit_ranker.HARD_RULES = o.get("hard_rules") or {}
+    _DROP_LEARNED[uid] = {str(r).strip().lower() for r in o.get("drop_learned_rules") or []}
     titles = [t for t in (o.get("extra_titles") or []) if str(t).strip()]
     os.environ["JOBBYO_BROADER_TITLES"] = "|".join(filter(None, [_BASE_ENV["JOBBYO_BROADER_TITLES"], *titles]))
     note = (o.get("review_note") or "").strip()
     os.environ["JOBBYO_REVIEW_NOTE"] = _BASE_ENV["JOBBYO_REVIEW_NOTE"] + (f"\n\nAgreed with the user: {note}" if note else "")
     if o:
         print(f"Saved search overrides for {uid}: {json.dumps(o)[:300]}")
+
+
+_DROP_LEARNED = {}  # uid -> learned rules the person contradicted (overrides "drop_learned_rules")
 
 
 # A test search writes what it found and turned down here (JOBBYO_PREVIEW_OUT).
@@ -7143,6 +7148,17 @@ def fetch_jfe_for_user(automation, search_contract, user_profile, avoid_urls, re
 
     # Free: every title, three per query (a long mixed query blurs the semantic match).
     titles = all_search_titles(automation, persona, user_profile) or keywords
+    # Filter in the index, not only in the query words: "remote" in the text barely
+    # narrowed anything (Dec 10: 7 of 40 results remote for a remote-only user).
+    _types = {str(t).lower().replace("-", "") for t in ((extract_job_preferences(automation or {}).get("location") or {}).get("type") or [])}
+    _places = extract_automation_locations(automation or {})[:10]
+    if _types == {"remote"}:
+        jfe_filters = {"workplace_types": ["remote"]}
+    elif _places:
+        jfe_filters = {"places": _places, "places_or_remote": "remote" in _types}
+    else:
+        jfe_filters = {}
+    print(f"job-fit-engine: index filters {jfe_filters}")
     where = (" in " + " or ".join(locations)) if locations else (" remote" if workplace_type == "Remote" else "")
     raw_results, seen_ids = [], set()
     for chunk in _chunks(titles, 3)[:5]:
@@ -7151,6 +7167,7 @@ def fetch_jfe_for_user(automation, search_contract, user_profile, avoid_urls, re
             resp = requests.post(
                 f"{JFE_API_BASE}/jobs/search",
                 params={"query": query, "search_type": "semantic", "max_results": limit},
+                json={"filters": jfe_filters} if jfe_filters else None,
                 timeout=30,
             )
             resp.raise_for_status()
@@ -7183,6 +7200,7 @@ def fetch_jfe_for_user(automation, search_contract, user_profile, avoid_urls, re
             resp = requests.post(
                 f"{JFE_API_BASE}/jobs/search",
                 params={"query": query, "search_type": "semantic", "max_results": max(10, limit // 3)},
+                json={"filters": jfe_filters} if jfe_filters else None,
                 timeout=30,
             )
             resp.raise_for_status()
@@ -7527,6 +7545,9 @@ def find_jobs_for_user(
     learned_notes = feedback_learning.preference_notes(
         None if NO_GPT_MODE else client, user_profile.get("uid"), rejected_jobs_from_automation,
     )
+    _drop = _DROP_LEARNED.get(user_profile.get("uid")) or set()
+    if _drop and learned_notes.get("rules"):  # rules they told us are wrong (WhatsApp agent)
+        learned_notes = {**learned_notes, "rules": [r for r in learned_notes["rules"] if str(r).strip().lower() not in _drop]}
     _LEARNED_REVIEW_CONTEXT[user_profile.get("uid")] = "\n\n".join(p for p in [
         feedback_learning.review_context(learned_notes, rejected_jobs_from_automation),
         team_corrections.review_context(user_profile.get("uid") or "") + os.getenv("JOBBYO_REVIEW_NOTE", ""),
@@ -8376,6 +8397,16 @@ def find_jobs_for_user(
             minimum_viable_mode=minimum_viable_mode,
         )
         round_metrics["openai_review_calls"] += 1
+        if fit_ranker.HARD_RULES:  # their confirmed rules: never broken, not even by a filler
+            _kept = []
+            for _j in approved_jobs:
+                _why = fit_ranker.user_rule_reason(_j)
+                if _why:
+                    print(f"USER RULE SKIP: {_j.get('title')} - {_j.get('company')} - {_why}")
+                    review_rejected_jobs.append({**_j, "review_decision": "user_rule", "review_reason": _why})
+                else:
+                    _kept.append(_j)
+            approved_jobs = _kept
 
         review_rejected_jobs_this_round.extend(review_rejected_jobs)
         rejected_jobs.extend({**job, "round_mode": round_mode, "batch": batch_number} for job in review_rejected_jobs)
