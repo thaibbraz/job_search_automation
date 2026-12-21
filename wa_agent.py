@@ -446,6 +446,12 @@ TOOLS = [
     },
 ]
 
+# On hold (approval_hold.py in the search; see _on_hold below)
+HOLD_ON = os.getenv("JOBBYO_APPROVAL_HOLD", "0").strip().lower() in ("1", "true", "yes")
+HOLD_AT = int(os.getenv("JOBBYO_APPROVAL_HOLD_AT", "10") or 10)
+HOLD_DAYS = int(os.getenv("JOBBYO_APPROVAL_HOLD_DAYS", "14") or 14)  # only the last 14 days count
+HOLD_HOURS = int(os.getenv("JOBBYO_APPROVAL_HOLD_HOURS", "48") or 48)  # waiting longer than 48h
+
 SYSTEM = f"""You are Jobbyo's career agent on WhatsApp: a warm, direct, expert headhunter who helps one job seeker get more \
 and better job matches. Jobbyo finds jobs for them every day and a human team applies to the ones they approve.
 
@@ -461,7 +467,7 @@ with each job's link - their numbers always mean the LAST numbered list you sent
 Don't resend jobs they already got as if new. job_details when they ask about one. They can approve or skip right here: "yes 1 3", "skip 2, too junior" -> decide_jobs, then confirm \
 in one line what you approved (Jobbyo applies now) and skipped. Approving starts a real application, so only what they clearly said.
 - Add jobs from a test search to their list (add_jobs) only when they ask for those jobs. They can also approve in the app ({APP_URL}).
-- A job link they found themselves and want Jobbyo to apply to -> add_job_link (apply=true when they asked to apply). \
+{"- If they have " + str(HOLD_AT) + "+ jobs waiting more than " + str(HOLD_HOURS) + " hours for their approval and approved or skipped nothing in that time, the daily search adds no new jobs until they approve or skip them: that is why new matches can stop. Say it plainly, and offer to go through the waiting ones with them now (get_jobs)." + chr(10) if HOLD_ON else ""}- A job link they found themselves and want Jobbyo to apply to -> add_job_link (apply=true when they asked to apply). \
 A LinkedIn/Indeed/board link: ask for the company's own job page link first; hand off only if they don't have one.
 - Questions about a job (salary, team, requirements, visa, what the role does) -> job_details: it reads the job page \
 when we don't have the description. Answer from it; if it doesn't say, say so honestly. A page that won't open usually \
@@ -1390,10 +1396,11 @@ def _send_new_jobs(uid, urls=None, morning=False):
             fresh = {j["job_url"] for j in jobs}
             two_weeks = (now() - timedelta(days=REMIND_DAYS)).isoformat()[:19]
             older = [j for j in waiting if j["job_url"] not in fresh and str(j.get("addedAt") or "")[:19] >= two_weeks]
-        if not jobs and not older:
+        held = _on_hold(waiting, uid) if morning and not jobs else []  # on hold: all of them, not just the last 2 weeks
+        if not jobs and not older and not held:
             return
         if not jobs:
-            _send_reminder(phone, uid, state, older)
+            _send_reminder(phone, uid, state, held or older, hold=bool(held))
             return
         pro = _PRO is not None and _PRO.is_pro(phone)
         if pro and not urls:
@@ -1439,9 +1446,31 @@ def _send_new_jobs(uid, urls=None, morning=False):
 
 REMIND_DAYS = int(os.getenv("WA_AGENT_REMIND_DAYS", "14"))
 
+# On hold (job_search_automation/approval_hold.py has the same rule; this runs in its own
+# container): 10+ jobs from earlier days waiting for their approval = the nightly search adds
+# no new ones, and the morning reminder says so. Off unless JOBBYO_APPROVAL_HOLD=1 (HOLD_ON, set above SYSTEM).
 
-def _send_reminder(phone, uid, state, older):
-    """No new jobs today, but some still wait for their yes: a short reminder with the oldest few."""
+
+def _on_hold(waiting, uid):
+    """Their jobs waiting 48h+ (oldest first) if they're on hold, else []. Someone who
+    approved or skipped anything in the last 48h is still going through them: not on hold."""
+    if not HOLD_ON:
+        return []
+    t = datetime.now(timezone.utc)
+    start, cutoff = (t - timedelta(days=HOLD_DAYS)).isoformat()[:19], (t - timedelta(hours=HOLD_HOURS)).isoformat()[:19]
+    old = sorted((j for j in waiting if not j.get("jobClosed") and start <= str(j.get("addedAt") or "")[:19] < cutoff),
+                 key=lambda j: str(j.get("addedAt") or ""))
+    if len(old) < HOLD_AT:
+        return []
+    for j in get_automation(uid).get("selectedJobs") or []:
+        if any(str(j.get(k) or "")[:19] >= cutoff for k in ("approvedAt", "rejectedAt")):
+            return []
+    return old
+
+
+def _send_reminder(phone, uid, state, older, hold=False):
+    """No new jobs today, but some still wait for their yes: a short reminder with the oldest few.
+    hold: on hold (no new jobs until they go through them), so it says that."""
     oldest = sorted(older, key=lambda j: str(j.get("addedAt") or ""))
     days = 0
     try:
@@ -1452,8 +1481,12 @@ def _send_reminder(phone, uid, state, older):
     name = " " + first.capitalize() if first else ""
     pro = _PRO is not None and _PRO.is_pro(phone)
     shown = sorted(oldest, key=_PRO.grade, reverse=True)[:5] if pro else oldest[:5]
-    lines = [f"Good morning{name} ☀️ {len(older)} job{'s are' if len(older) > 1 else ' is'} still waiting for your yes"
-             + (f" (the oldest from {days} days ago)" if days >= 2 else "") + ". Jobs close fast, so the sooner the better:"]
+    if hold:
+        lines = [f"Good morning{name} ☀️ {len(older)} jobs are waiting for your approval, so we've paused your new matches "
+                 "until you go through them. Approve the ones you like and skip the rest, and new matches start again the next day:"]
+    else:
+        lines = [f"Good morning{name} ☀️ {len(older)} job{'s are' if len(older) > 1 else ' is'} still waiting for your yes"
+                 + (f" (the oldest from {days} days ago)" if days >= 2 else "") + ". Jobs close fast, so the sooner the better:"]
     for n, j in enumerate(shown, 1):
         lines.append(f"{n}. " + (_PRO.tier_label(j) + " " if pro else "") + f"*{j.get('title') or 'Job'}*"
                      + (f" - {j['company']}" if j.get("company") else "") + f"\n{j['job_url']}")
@@ -1466,7 +1499,8 @@ def _send_reminder(phone, uid, state, older):
     state["shown_jobs"] = [j["job_url"] for j in shown]
     msgs = _repair(state.setdefault("messages", []))
     msgs.append({"role": "user", "content": "(From Jobbyo, not from the client: the morning reminder of jobs still waiting for "
-                 "their approval. You sent them this list; these are their numbers 1-%d, job_urls in order: %s)"
+                 "their approval." + (" They're on hold: the daily search adds no new jobs until they approve or skip these." if hold else "")
+                 + " You sent them this list; these are their numbers 1-%d, job_urls in order: %s)"
                  % (len(shown), json.dumps(state["shown_jobs"]))})
     msgs.append({"role": "assistant", "content": text})
     if send(phone, state, text):

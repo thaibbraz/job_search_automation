@@ -68,6 +68,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from date_utils import parse_utc_timestamp
+import approval_hold
 import approve_jobs
 import daily_targets
 import email_pauses
@@ -2213,7 +2214,8 @@ async def admin_search_run(req: SearchRunRequest, background_tasks: BackgroundTa
         if req.only_short:
             day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
             daily = await admin_search_daily(day)
-            emails = [u["email"] for u in daily["users"] if u["missing"] > 0 and u["email"] and not u.get("automation_paused")]
+            emails = [u["email"] for u in daily["users"] if u["missing"] > 0 and u["email"] and not u.get("automation_paused")
+              and not u.get("on_hold")]
             if not emails:
                 return {"accepted": False, "message": "Everyone already has their jobs today."}
             tag = "hc" if req.hc_only else "fill"
@@ -2955,16 +2957,22 @@ async def admin_search_daily(day: Optional[str] = None):
             if not uid:
                 continue
             try:
-                jobs = _selected_jobs(_fetch_user_automation_sync(uid))
+                automation = _fetch_user_automation_sync(uid) or {}
+                jobs = _selected_jobs(automation)
             except Exception as exc:
                 print(f"[admin/daily] automation for {uid}: {exc}")
                 continue
             feedback = _feedback(jobs)
+            try:  # 10+ jobs waiting 48h+ for their approval (approval_hold.py): the nightly search skips them
+                hold = approval_hold.check(automation, None)
+            except Exception:
+                hold = {"held": False, "waiting": 0}
             out.append({
                 "uid": uid, "name": user.get("displayName") or user.get("name") or "", "email": user.get("email", ""),
                 **_day_counts(uid, jobs, day, automated_urls),
                 "feedback_count": len(feedback), "feedback_with_text": sum(1 for f in feedback if f["feedback"]),
                 "automation_paused": user.get("automationPaused") or None,
+                "hold_waiting": hold["waiting"], "on_hold": bool(approval_hold.ENABLED and hold["held"]),
             })
         out.sort(key=lambda u: (-u["missing"], (u["name"] or u["email"]).lower()))
         return out
@@ -3045,7 +3053,8 @@ async def admin_search_fill_short(req: SearchRunRequest, background_tasks: Backg
     is topped up to the target (one run, users one after another)."""
     day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     daily = await admin_search_daily(day)
-    emails = [u["email"] for u in daily["users"] if u["missing"] > 0 and u["email"] and not u.get("automation_paused")]
+    emails = [u["email"] for u in daily["users"] if u["missing"] > 0 and u["email"] and not u.get("automation_paused")
+              and not u.get("on_hold")]
     if not emails:
         return {"accepted": False, "message": "Everyone already has their jobs today."}
     env = _search_env(req.model, req.profile)

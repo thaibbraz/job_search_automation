@@ -32,6 +32,7 @@ import requests
 from dotenv import load_dotenv
 
 from date_utils import is_same_utc_date
+import approval_hold
 import email_pauses
 import feedback_learning
 
@@ -608,6 +609,96 @@ def send_email(user_profile, automation, jobs, override_email=None):
 
 
 # ---------------------------------------------------------------------------
+# On hold (approval_hold.py): 10+ jobs waiting from earlier days -> no new jobs,
+# and instead of the daily list, an email asking them to go through those first.
+# At most every HOLD_EMAIL_EVERY_DAYS days, so it doesn't nag every morning.
+# ---------------------------------------------------------------------------
+
+HOLD_EMAIL_EVERY_DAYS = 2
+_HOLD_EMAILED = RUN_LOGS_DIR / "hold_emailed.json"
+
+
+def _hold_emailed_recently(email):
+    try:
+        last = json.loads(_HOLD_EMAILED.read_text()).get(email.lower())
+    except (OSError, ValueError):
+        return False
+    return bool(last) and (date.today() - date.fromisoformat(last)).days < HOLD_EMAIL_EVERY_DAYS
+
+
+def _hold_emailed_save(email):
+    try:
+        data = json.loads(_HOLD_EMAILED.read_text())
+    except (OSError, ValueError):
+        data = {}
+    data[email.lower()] = date.today().isoformat()
+    RUN_LOGS_DIR.mkdir(exist_ok=True)
+    _HOLD_EMAILED.write_text(json.dumps(data))
+
+
+def send_hold_email(user_profile, waiting, override_email=None):
+    """You have N jobs waiting: approve or skip them and your new matches start again."""
+    email = override_email or user_profile.get("email") or ""
+    name = user_profile.get("displayName") or (user_profile.get("email") or "").split("@")[0]
+    first_name = name.split()[0] if name else "there"
+    n = len(waiting)
+
+    jobs_html = ""
+    for j in waiting[:5]:
+        title, company = j.get("title", "") or "Job", j.get("company", "")
+        url = j.get("job_url") or j.get("url") or ""
+        title_link = (f'<a href="{url}" style="color:#3A56E2;text-decoration:underline;font-weight:700;">{title}</a>'
+                      if url else f'<strong style="color:#3A56E2;">{title}</strong>')
+        jobs_html += f'<p style="margin:0 0 14px 0;font-size:15px;color:#111827;line-height:1.7;">{title_link}{" at " + company if company else ""}</p>'
+    more = f'<p style="margin:0 0 20px 0;font-size:14px;color:#6b7280;">+{n - 5} more in the app.</p>' if n > 5 else ""
+
+    html_content = f"""<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
+<body style="font-family:Georgia,serif;background:#ffffff;margin:0;padding:0;color:#111827;">
+  <div style="max-width:580px;margin:0 auto;padding:40px 24px;">
+
+    <p style="margin:0 0 6px 0;font-size:12px;font-weight:700;color:#3A56E2;text-transform:uppercase;letter-spacing:0.08em;font-family:Arial,sans-serif;">Jobbyo</p>
+    <p style="margin:0 0 24px 0;font-size:15px;line-height:1.7;">Hi {first_name},</p>
+    <p style="margin:0 0 16px 0;font-size:15px;line-height:1.7;">You have <strong>{n} jobs</strong> waiting for your approval, and we can only apply to the ones you say yes to.</p>
+    <p style="margin:0 0 28px 0;font-size:15px;line-height:1.7;">So we've paused your new matches until you go through them. Approve the ones you like and skip the rest: it takes two minutes, and your new matches start again the next day.</p>
+    {jobs_html}
+    {more}
+    <div style="text-align:center;margin:28px 0 16px 0;">
+      <a href="https://app.jobbyo.ai/auto-apply" style="display:inline-block;background:#3A56E2;color:#ffffff;text-decoration:none;padding:12px 32px;border-radius:6px;font-size:14px;font-family:Arial,sans-serif;font-weight:600;">
+        Review &amp; Approve Jobs
+      </a>
+    </div>
+    <p style="margin:28px 0 0 0;font-size:15px;line-height:1.7;">Best,<br>Jobbyo</p>
+
+  </div>
+</body>
+</html>"""
+
+    payload = {
+        "sender": {"name": SENDER_NAME, "email": SENDER_EMAIL},
+        "to": [{"email": email, "name": name}],
+        "subject": f"{n} jobs are waiting for your approval, {first_name}",
+        "htmlContent": html_content,
+    }
+    try:
+        res = requests.post(
+            f"{BREVO_API_URL}/smtp/email",
+            headers={"accept": "application/json", "api-key": BREVO_API_KEY, "content-type": "application/json"},
+            json=payload,
+            timeout=30,
+        )
+        if res.status_code >= 400:
+            print(f"  Brevo error {res.status_code}: {res.text[:200]}")
+            return False
+        print(f"  Hold email sent → {email}  ({n} waiting)")
+        return True
+    except Exception as e:
+        print(f"  Hold email failed for {email}: {e}")
+        return False
+
+
+# ---------------------------------------------------------------------------
 # Slack summary
 # ---------------------------------------------------------------------------
 
@@ -633,7 +724,8 @@ def post_slack(text):
 HIGH_REJECTION_THRESHOLD = 5
 
 
-def send_slack_summary(emailed_users, skipped_users, pending_users, high_rejection_users=None, paused_users=None):
+def send_slack_summary(emailed_users, skipped_users, pending_users, high_rejection_users=None, paused_users=None,
+                       held_users=None):
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     lines = [f"Laras here with the email send recap ({now}):"]
 
@@ -642,6 +734,12 @@ def send_slack_summary(emailed_users, skipped_users, pending_users, high_rejecti
         lines.append(f"⏭️ {len(skipped_users)} skipped (already sent today).")
     if paused_users:
         lines.append(f"⏸️ {len(paused_users)} paused (jobs added, no email): " + ", ".join(u["email"] for u in paused_users))
+
+    if held_users:
+        lines.append(f"⏸️ *{len(held_users)} on hold* ({approval_hold.HOLD_AT}+ jobs waiting for their approval, no new jobs):")
+        for u in held_users:
+            lines.append(f"  • {u['name']} ({u['email']}) — {u['waiting']} waiting"
+                         + (" · reminder sent" if u.get("emailed") else ""))
 
     if pending_users:
         lines.append(f"⚠️ *{len(pending_users)} below threshold ({MIN_JOBS_TO_EMAIL} jobs):*")
@@ -696,6 +794,19 @@ def process_user(user, force=False):
     # rejection rate is worth a human looking at, independent of whether this
     # user got emailed today.
     rejected_today = len([j for j in today_jobs if _status(j) == "rejected"])
+
+    if approval_hold.ENABLED:
+        hold = approval_hold.check(automation, datetime.now(timezone.utc).date(), mode)
+        if hold["held"]:
+            waiting = approval_hold.waiting_old(selected_jobs, datetime.now(timezone.utc).date())
+            print(f"  {name} ({email}) — on hold: {hold['waiting']} jobs waiting for their approval")
+            sent = False
+            if not email_pauses.is_paused(email) and (force or not _hold_emailed_recently(email)):
+                sent = send_hold_email(user_profile, waiting)
+                if sent:
+                    _hold_emailed_save(email)
+            return {"name": name, "email": email, "uid": uid, "held": True, "waiting": hold["waiting"],
+                    "emailed": sent, "pending_count": 0, "rejected_today": 0}
 
     count = len(jobs_for_count)
     print(f"  {name} ({email})  mode={mode}  today={count}  emailable={len(jobs_for_email)}  rejected={rejected_today}  force={force}")
@@ -784,6 +895,7 @@ def main():
     skipped_users = []
     pending_users = []
     paused_users = []
+    held_users = []
 
     for user in paid_users:
         uid = user.get("uid") or user.get("id") or ""
@@ -801,6 +913,10 @@ def main():
 
         result = process_user(user, force=force)
         if result is None:
+            continue
+
+        if result.get("held"):
+            held_users.append(result)
             continue
 
         if result["emailed"]:
@@ -827,6 +943,10 @@ def main():
         print(f"Paused — jobs added, no email ({len(paused_users)}):")
         for u in paused_users:
             print(f"  ⏸️  {u['name']} ({u['email']})")
+    if held_users:
+        print(f"On hold — {approval_hold.HOLD_AT}+ jobs waiting ({len(held_users)}):")
+        for u in held_users:
+            print(f"  ⏸️  {u['name']} ({u['email']})  {u['waiting']} waiting" + ("  reminder sent" if u["emailed"] else ""))
     print(f"Still pending ({len(pending_users)}):")
     for u in pending_users:
         print(f"  🔴 {u['name']} ({u['email']})  {u['pending_count']}/{MIN_JOBS_TO_EMAIL} jobs")
@@ -841,7 +961,7 @@ def main():
             print(f"  🚫 {u['name']} ({u['email']})  {u['rejected_today']} rejected")
 
     if not single_email:
-        send_slack_summary(emailed_users, skipped_users, pending_users, high_rejection_users, paused_users)
+        send_slack_summary(emailed_users, skipped_users, pending_users, high_rejection_users, paused_users, held_users)
 
 
 if __name__ == "__main__":

@@ -37,6 +37,8 @@ try:
 except ImportError:
     pass  # dotenv not installed — rely on env vars being set externally (GitHub Actions, shell export)
 
+import approval_hold  # after .env is loaded: it reads JOBBYO_APPROVAL_HOLD
+
 
 def env_truthy(name, default=False):
     value = os.getenv(name)
@@ -9793,6 +9795,34 @@ def main():
             _before = len(users)
             users = [u for u in users if u.get("uid") not in _empty_today]
             print(f"Skipping {_before - len(users)} user(s) already searched today with 0 jobs found.")
+
+    # On hold: 10+ jobs from earlier days still waiting for their approval -> no
+    # new jobs tonight; the morning email / WhatsApp ask them to go through those
+    # first (approval_hold.py). Scheduled runs only: a run the team starts for
+    # one person always runs.
+    if approval_hold.ENABLED and not single_user_mode and users:
+        _today, _kept, _held = run_today(), [], []
+        print("\n============================================================")
+        print(f"APPROVAL HOLD: {approval_hold.HOLD_AT}+ jobs waiting from earlier days = no new jobs tonight")
+        print("============================================================")
+        for u in users:
+            try:
+                automation = u.get("_automation_cache") or get_user_automation(u.get("uid"))
+                if automation is not None:
+                    u["_automation_cache"] = automation
+                hold = approval_hold.check(automation or {}, _today, get_automation_mode(automation or {}))
+            except Exception as e:
+                print(f"  could not check {u.get('email')}: {e} (searching as usual)")
+                hold = {"held": False}
+            if hold["held"]:
+                _held.append({"uid": u.get("uid"), "email": u.get("email"), "name": u.get("displayName"),
+                              "waiting": hold["waiting"]})
+                print(f"  ⏸ {u.get('displayName')} — {u.get('email')}: {hold['waiting']} waiting, on hold")
+            else:
+                _kept.append(u)
+        approval_hold.save_held(_held, _today)
+        print(f"On hold: {len(_held)} · searching: {len(_kept)}")
+        users = _kept
 
     # Round 1: every eligible user gets quota-mode batches.
     first_round_results = run_round(
