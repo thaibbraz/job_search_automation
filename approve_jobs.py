@@ -797,7 +797,7 @@ def process_user(user, force=False):
 
     if approval_hold.ENABLED:
         hold = approval_hold.check(automation, datetime.now(timezone.utc).date(), mode)
-        if hold["held"]:
+        if hold["held"] and hold.get("by") == "rule":  # paused by hand in the admin: no hold email
             waiting = approval_hold.waiting_old(selected_jobs, datetime.now(timezone.utc).date())
             print(f"  {name} ({email}) — on hold: {hold['waiting']} jobs waiting for their approval")
             sent = False

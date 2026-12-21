@@ -99,14 +99,28 @@ def _mode(automation: Dict[str, Any]) -> str:
     return "auto"
 
 
-def check(automation: Dict[str, Any], today: date, mode: Optional[str] = None) -> Dict[str, Any]:
-    """{held, waiting} for one person. mode: pass the caller's own reading of it."""
+def override(automation: Dict[str, Any]) -> str:
+    """The team's choice in the admin (automation.approvalHold.mode): "off" = never on
+    hold (search runs), "on" = job search paused by hand, "" = the rule decides."""
+    o = (automation or {}).get("approvalHold") or {}
+    m = str(o.get("mode") or "").lower() if isinstance(o, dict) else ""
+    return m if m in ("on", "off") else ""
+
+
+def check(automation: Dict[str, Any], today: Any = None, mode: Optional[str] = None) -> Dict[str, Any]:
+    """{held, waiting, by} for one person. by: "rule" (10+ waiting 48h+, quiet 48h) or
+    "team" (paused by hand in the admin). The hold emails / WhatsApp go only for "rule".
+    mode: pass the caller's own reading of it."""
     a = automation or {}
-    if (mode or _mode(a)) == "auto":
-        return {"held": False, "waiting": 0}
+    o = override(a)
     jobs = a.get("selectedJobs") or (a.get("automation_data") or {}).get("selectedJobs") or []
     n = len(waiting_old(jobs, today))
-    return {"held": n >= HOLD_AT and not active_recently(jobs), "waiting": n}
+    if o == "on":
+        return {"held": True, "waiting": n, "by": "team", "override": o}
+    if o == "off" or (mode or _mode(a)) == "auto":
+        return {"held": False, "waiting": n if o == "off" else 0, "by": "", "override": o}
+    held = n >= HOLD_AT and not active_recently(jobs)
+    return {"held": held, "waiting": n, "by": "rule" if held else "", "override": o}
 
 
 def save_held(held: List[Dict[str, Any]], day: date) -> None:

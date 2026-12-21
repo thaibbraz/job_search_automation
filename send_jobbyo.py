@@ -9817,7 +9817,8 @@ def main():
             if hold["held"]:
                 _held.append({"uid": u.get("uid"), "email": u.get("email"), "name": u.get("displayName"),
                               "waiting": hold["waiting"]})
-                print(f"  ⏸ {u.get('displayName')} — {u.get('email')}: {hold['waiting']} waiting, on hold")
+                print(f"  ⏸ {u.get('displayName')} — {u.get('email')}: "
+                      + ("paused by the team (admin)" if hold.get("by") == "team" else f"{hold['waiting']} waiting, on hold"))
             else:
                 _kept.append(u)
         approval_hold.save_held(_held, _today)

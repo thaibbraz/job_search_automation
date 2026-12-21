@@ -2973,6 +2973,7 @@ async def admin_search_daily(day: Optional[str] = None):
                 "feedback_count": len(feedback), "feedback_with_text": sum(1 for f in feedback if f["feedback"]),
                 "automation_paused": user.get("automationPaused") or None,
                 "hold_waiting": hold["waiting"], "on_hold": bool(approval_hold.ENABLED and hold["held"]),
+                "hold_by": hold.get("by") or "", "hold_override": hold.get("override") or "",
             })
         out.sort(key=lambda u: (-u["missing"], (u["name"] or u["email"]).lower()))
         return out
@@ -3252,6 +3253,30 @@ async def admin_emails_pause(req: EmailPause):
         raise HTTPException(status_code=422, detail="Not an email address.")
     pauses = await asyncio.to_thread(email_pauses.set_paused, req.email, req.paused, req.reason)
     return {"email": req.email.strip().lower(), "paused": req.paused, "pauses": pauses}
+
+
+class HoldChoice(BaseModel):
+    mode: str  # "off" = unpause (never on hold), "on" = pause the job search, "auto" = the rule decides
+    reason: str = ""
+
+
+@app.put("/admin/search/users/{uid}/hold")
+async def admin_search_hold(uid: str, req: HoldChoice):
+    """The team's pause / unpause of someone's job search (approval_hold.py). Stored on
+    their automation (approvalHold), which the search, the emails and WhatsApp all read."""
+    uid = _safe_uid(uid)
+    mode = (req.mode or "").lower()
+    if not uid or mode not in ("on", "off", "auto"):
+        raise HTTPException(status_code=422, detail="mode must be on, off or auto.")
+    value = None if mode == "auto" else {"mode": mode, "reason": req.reason[:200],
+                                          "at": datetime.now(timezone.utc).isoformat()[:19]}
+
+    def call():
+        return requests.put(f"{BACKEND_BASE}/automations/users/{uid}", json={"approvalHold": value}, timeout=20)
+    resp = await asyncio.to_thread(call)
+    if not resp.ok:
+        raise HTTPException(status_code=resp.status_code, detail=f"Backend refused: {resp.text[:200]}")
+    return {"uid": uid, "mode": mode}
 
 
 class AutomationPause(BaseModel):

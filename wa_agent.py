@@ -1462,7 +1462,10 @@ def _on_hold(waiting, uid):
                  key=lambda j: str(j.get("addedAt") or ""))
     if len(old) < HOLD_AT:
         return []
-    for j in get_automation(uid).get("selectedJobs") or []:
+    automation = get_automation(uid)
+    if ((automation.get("approvalHold") or {}).get("mode") or "") in ("on", "off"):
+        return []  # the team's choice in the admin: unpaused, or paused by hand (no hold message)
+    for j in automation.get("selectedJobs") or []:
         if any(str(j.get(k) or "")[:19] >= cutoff for k in ("approvedAt", "rejectedAt")):
             return []
     return old
