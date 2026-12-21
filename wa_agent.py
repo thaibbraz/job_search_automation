@@ -1363,6 +1363,14 @@ def _send_new_jobs(uid, urls=None, morning=False):
         if state.get("paused") or state.get("paused_hard"):
             log(f"…{phone[-4:]} new jobs not sent: a person has the chat")
             return
+        if _PRO is not None and _PRO.is_pro(phone):  # quiet 3+ days: no daily lists (wa_pro: weekly / win-back)
+            try:
+                plan = _PRO.quiet_plan(state, _PRO.applied_7d(_their_jobs(uid)))
+            except Exception:
+                plan = None
+            if plan:
+                log(f"…{phone[-4:]} new jobs not sent: quiet {plan['quiet_days']} days (group {plan['group']})")
+                return
         if not allowed(state):
             log(f"…{phone[-4:]} new jobs not sent: no WhatsApp permission")
             return
@@ -1727,7 +1735,14 @@ def admin_app():
             saved = {}
         for p, uid in ENV_USERS.items():
             saved.setdefault(p, {"uid": uid, "on": True, "fixed": True})
-        return {"users": saved, "budget": budget(), "budget_history": budget_history(), "caps": {"claude_usd": DAILY_CLAUDE_USD, "tests": DAILY_TESTS_ALL, "scans": DAILY_SCANS_ALL}}
+        winback = []  # quiet everywhere: the CRM turns these into tasks for the CS manager
+        for phone, uid in USERS.refresh().items():
+            q = _quiet(load_state(phone), uid)
+            if q and q["group"] == 2:
+                winback.append({"uid": uid, "phone": phone, "name": (saved.get(phone) or {}).get("name") or "",
+                                **q, **{k: v for k, v in _job_counts(uid).items() if k in ("waiting", "applied_7d")}})
+        return {"users": saved, "budget": budget(), "budget_history": budget_history(), "winback": winback,
+                "caps": {"claude_usd": DAILY_CLAUDE_USD, "tests": DAILY_TESTS_ALL, "scans": DAILY_SCANS_ALL}}
 
     @app.put("/users")
     def set_user_ep(body: dict, x_admin_key: str = Header(default="")):
@@ -1772,6 +1787,47 @@ def admin_app():
             save_state(phone, s)
         return {"sent": ok}
 
+    _JOBS_CACHE = {}  # uid -> (time, counts): the admin list refreshes every 10s, jobs every 10 min
+
+    def _job_counts(uid):
+        hit = _JOBS_CACHE.get(uid)
+        if hit and time.time() - hit[0] < 600:
+            return hit[1]
+        if not (hit and hit[1].get("_loading")):
+            _JOBS_CACHE[uid] = (hit[0] if hit else 0, {**(hit[1] if hit else {}), "_loading": True})
+
+            def load():
+                try:
+                    jobs = get_automation(uid).get("selectedJobs") or []
+                    week = (now() - timedelta(days=7)).isoformat()[:10]
+                    waiting = [j for j in jobs if (j.get("status") or "") in AWAITING and not j.get("jobClosed")]
+                    oldest = min((str(j.get("addedAt") or "")[:10] for j in waiting if j.get("addedAt")), default="")
+                    counts = {"waiting": len(waiting), "oldest_waiting": oldest or None,
+                              "applied_7d": sum(1 for j in jobs if str(j.get("appliedDate") or "")[:10] >= week)}
+                except Exception:
+                    counts = (hit[1] if hit else {}) | {"_loading": False}
+                _JOBS_CACHE[uid] = (time.time(), counts)
+            threading.Thread(target=load, daemon=True).start()
+        return {k: v for k, v in ((hit[1] if hit else {}) or {}).items() if not k.startswith("_")}
+
+    def _summary(s):
+        """Where they stand, at a glance: who wrote last and when, what's unanswered."""
+        tr = [t for t in s.get("transcript") or [] if t.get("from") in ("user", "agent", "team")]
+        them = next((t for t in reversed(tr) if t["from"] == "user"), None)
+        us = next((t for t in reversed(tr) if t["from"] != "user" and t.get("ok") is not False), None)
+        after = tr[tr.index(them) + 1:] if them else tr
+        return {"last_from_them_at": them and them.get("at"), "last_from_us_at": us and us.get("at"),
+                "unanswered": sum(1 for t in after if t["from"] != "user" and t.get("ok") is not False),
+                "last_failed": bool(tr and tr[-1].get("ok") is False)}
+
+    def _quiet(s, uid):
+        """Where a quiet customer is in the plan (wa_pro.quiet_plan), from the cached job counts."""
+        counts = _job_counts(uid)
+        if _PRO is None or "applied_7d" not in counts:
+            return None
+        plan = _PRO.quiet_plan(s, counts["applied_7d"])
+        return plan and {k: plan[k] for k in ("group", "day", "quiet_days", "done", "person_at")}
+
     @app.get("/chats")
     def chats(x_admin_key: str = Header(default="")):
         check(x_admin_key)
@@ -1784,6 +1840,7 @@ def admin_app():
                         "last_at": last.get("at"), "last_test_at": (s.get("last_test") or {}).get("at"),
                         "notes": s.get("notes", []), "busy": LOCKS.get(phone).locked() if LOCKS.get(phone) else False,
                         "last_test": {k: (v[:15] if isinstance(v, list) else v) for k, v in (s.get("last_test") or {}).items()},
+                        "summary": {**_summary(s), **_job_counts(USERS[phone]), "quiet": _quiet(s, USERS[phone])},
                         "transcript": s.get("transcript", [])[-150:]})
         out.sort(key=lambda c: c.get("last_at") or "", reverse=True)
         return {"chats": out}

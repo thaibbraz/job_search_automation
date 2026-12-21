@@ -682,6 +682,157 @@ def _mark(phone, **kw):
         w.save_state(phone, s)
 
 
+# ── people who don't answer ──────────────────────────────────────────────────
+# Quiet 3+ days on WhatsApp:
+#  group 1 - still approves/applies in the app: no daily messages, only the Friday summary
+#            (and urgent news like an interview).
+#  group 2 - quiet everywhere: win them back - day 3 their top 3 jobs ("reply yes"), day 5
+#            ask what to change, day 7 a person (Slack + a CRM task for the CS manager),
+#            day 10 companies hiring for them, then one light useful message a week.
+# Any reply puts them back to normal. Day 3 = the first time we notice (people already
+# quiet for weeks start at day 3 now, not in the middle).
+QUIET_AFTER = 3
+WINBACK_STEPS = (("d3", 3), ("d5", 5), ("d7", 7), ("d10", 10))
+WINBACK_WHY = {
+    "d5": ("WIN-BACK, day 5: they haven't replied for {q} days and haven't approved anything lately. Write ONE short, "
+           "warm message (2-3 lines): ask if the jobs aren't right for them and what you should change, and say you'll "
+           "fix their search today (change_search when they answer). One question. No job list, no guilt, don't say how "
+           "long they've been quiet."),
+    "d10": ("WIN-BACK, day 10: show them what they're missing. Use search_library or market_trends (and their waiting "
+            "jobs) to name 3 real companies hiring this week for roles like theirs. One short message, then one easy next "
+            "step: reply *yes* and you'll apply, or *show me*. Only real names from the tools."),
+    "weekly": ("WIN-BACK, weekly: one short, useful message - their best new job (title, company, link, why it fits in "
+               "one line) or one real market insight for them. Light and friendly, no pressure, no questions about why "
+               "they're quiet. Or SKIP if nothing is worth it."),
+}
+
+
+def applied_7d(jobs):
+    week = (w.now() - timedelta(days=7)).isoformat()[:10]
+    return sum(1 for j in jobs if str(j.get("appliedDate") or "")[:10] >= week)
+
+
+def quiet_plan(state, applied_week):
+    """None = normal. Else where they are: group 1 (uses the app) or 2 (quiet everywhere) and the day."""
+    tr = [t for t in state.get("transcript") or [] if t.get("from") in ("user", "agent", "team")]
+    if not tr:
+        return None
+    ref = max((t.get("at") for t in tr if t.get("from") == "user"), default=None) or tr[0].get("at")
+    ref_t, nowt = _ts(ref), w.now()
+    if not ref_t:
+        return None
+    quiet = (nowt - ref_t).total_seconds() / 86400
+    if quiet < QUIET_AFTER:
+        return None
+    wb = state.get("winback") or {}
+    mine = wb.get("ref") == ref
+    anchor = _ts(wb.get("anchor")) if mine and _ts(wb.get("anchor")) else (
+        ref_t if quiet < QUIET_AFTER + 1 else nowt - timedelta(days=QUIET_AFTER))
+    return {"group": 1 if applied_week > 0 else 2, "day": int((nowt - anchor).total_seconds() // 86400),
+            "quiet_days": int(quiet), "ref": ref, "anchor": anchor.isoformat(),
+            "done": list(wb.get("done") or []) if mine else [], "person_at": wb.get("person_at") if mine else None}
+
+
+def _next_step(plan, wb):
+    for name, day in WINBACK_STEPS:
+        if name not in plan["done"]:
+            return name if plan["day"] >= day else None
+    last = _ts(wb.get("weekly_at"))
+    if plan["day"] >= 14 and (not last or w.now() - last >= timedelta(days=7)):
+        return "weekly"
+    return None
+
+
+def _top3(phone, uid, dry):
+    waiting = [j for j in w._their_jobs(uid) if (j.get("status") or "") in w.AWAITING and not j.get("jobClosed")]
+    top = sorted(waiting, key=grade, reverse=True)[:3]
+    if not top:
+        return None
+    first = w._first_name(phone)
+    lines = [f"Hi{' ' + first.capitalize() if first else ''} 👋 I picked your {len(top)} best "
+             f"match{'es' if len(top) > 1 else ''} for you:"]
+    for n, j in enumerate(top, 1):
+        lines.append(f"{n}. *{(j.get('title') or 'Job').strip()}*" + (f" - {j['company'].strip()}" if j.get("company") else "") + f"\n{j['job_url']}")
+    lines.append("Reply *yes* and I'll apply to " + ("all 3." if len(top) == 3 else "both." if len(top) == 2 else "it."))
+    text = "\n\n".join(lines)
+    if dry:
+        return [text]
+    state = w.load_state(phone)
+    state["phone"], state["uid"] = phone, uid
+    state["shown_jobs"] = [j["job_url"] for j in top]
+    msgs = w._repair(state.setdefault("messages", []))
+    msgs.append({"role": "user", "content": "(From Jobbyo, not from the client: they've been quiet for days, so you sent them "
+                 "only their top %d jobs. Their numbers 1-%d: %s. A plain 'yes' means approve all of them.)"
+                 % (len(top), len(top), json.dumps(state["shown_jobs"]))})
+    msgs.append({"role": "assistant", "content": text})
+    w.send(phone, state, text)
+    return [text]
+
+
+def _call_the_team(phone, uid, plan):
+    """Day 7: a person writes to them (the CRM shows a task for the CS manager from /users)."""
+    if not w.CS_SLACK:
+        return
+    try:
+        name = (json.loads((w.STATE_DIR / "users.json").read_text()).get(phone) or {}).get("name") or "A client"
+    except (OSError, ValueError):
+        name = "A client"
+    try:
+        waiting = sum(1 for j in w._their_jobs(uid) if (j.get("status") or "") in w.AWAITING)
+    except Exception:
+        waiting = "?"
+    text = (f":wave: *Win-back:* {name} (+{phone}) hasn't answered on WhatsApp for {plan['quiet_days']} days and hasn't "
+            f"approved anything this week ({waiting} jobs waiting).\n*{CS_MANAGER}:* please write to them personally on "
+            f"WhatsApp (admin, WhatsApp page) and offer a free 1:1 to reset their search: {PREP_CALL_URL}\n"
+            "It's in your CRM tasks too.")
+    threading.Thread(target=lambda: requests.post(w.CS_SLACK, json={"text": text}, timeout=10), daemon=True).start()
+
+
+CS_MANAGER = os.getenv("WA_PRO_CS_MANAGER", "Nadia")
+
+
+def winback(phone, uid, state, plan, local, dry=False):
+    wb = dict(state.get("winback") or {})
+    today = local.date().isoformat()
+    if wb.get("last_day") == today:
+        return {"skipped": "win-back: one step a day", "plan": plan}
+    step = _next_step(plan, wb)
+    if not step:
+        return {"skipped": f"win-back day {plan['day']}: nothing due", "plan": plan}
+    turn = w.LOCKS.setdefault(phone + ":turn", threading.Lock())
+    if not turn.acquire(blocking=False):
+        return {"skipped": "mid-conversation"}
+    before = len(w.load_state(phone).get("transcript") or [])
+    try:
+        w.log(f"…{phone[-4:]} win-back {step} (day {plan['day']}, quiet {plan['quiet_days']}d){' [dry]' if dry else ''}")
+        if step == "d3":
+            sent = _top3(phone, uid, dry) or []
+        elif step == "d7":
+            sent = []
+            if not dry:
+                _call_the_team(phone, uid, plan)
+        else:
+            sent = proactive_turn(phone, uid, WINBACK_WHY[step].format(q=plan["quiet_days"]), dry=dry)
+    finally:
+        turn.release()
+    if not dry:
+        sent = [t.get("text") for t in (w.load_state(phone).get("transcript") or [])[before:] if t.get("from") == "agent"]
+    real = [t for t in sent if t and t.strip().upper() != "SKIP"]
+    if not dry:
+        wb.update(ref=plan["ref"], anchor=plan["anchor"], group=2, last_day=today, done=plan["done"] + [step])
+        if step == "weekly":
+            wb["weekly_at"] = w.now().isoformat()
+        if step == "d7":
+            wb["person_at"] = w.now().isoformat()
+        marks = {"winback": wb}
+        if real:
+            c = dict(w.load_state(phone).get("pro_count") or {})
+            c[today] = c.get(today, 0) + 1
+            marks["pro_count"] = c
+        _mark(phone, **marks)
+    return {"moment": f"winback-{step}", "plan": plan, "messages": sent}
+
+
 def check(phone, force=None, dry=False):
     """One look at one person. force: 'daily' / 'friday' to run that moment now (tests)."""
     uid = w.USERS.get(phone)
@@ -695,6 +846,23 @@ def check(phone, force=None, dry=False):
     if not force and (sent_today >= MAX_PER_DAY or not DAY_START <= local.hour < DAY_END):
         return {"skipped": "outside their daytime or daily limit"}
     sig, urgent, due, new_ids = signals(uid, state)
+    plan = None
+    if not force:
+        try:
+            plan = quiet_plan(state, applied_7d(w._their_jobs(uid)))
+        except Exception as e:
+            w.log(f"quiet plan for …{phone[-4:]} failed: {e}")
+        if plan and (state.get("winback") or {}).get("ref") != plan["ref"] and not dry:
+            _mark(phone, winback={"ref": plan["ref"], "anchor": plan["anchor"], "done": [], "group": plan["group"]})
+            state = w.load_state(phone)
+    if plan and not (urgent or due):
+        if plan["group"] == 2:
+            return winback(phone, uid, state, plan, local, dry=dry)
+        sig = [x for x in sig if not x.startswith("QUIET")]  # group 1: their weekly summary, not a check-in
+        if not (local.weekday() == 4 and local.hour >= FRIDAY_AT and state.get("pro_week") != local.strftime("%G-%V")):
+            if not dry and state.get("pro_daily") != today:
+                _mark(phone, pro_daily=today)
+            return {"skipped": f"quiet {plan['quiet_days']}d but uses the app: Friday summary only", "plan": plan}
     moment = None
     if force:
         moment = force
