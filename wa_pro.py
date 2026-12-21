@@ -341,7 +341,7 @@ def tool_change_search(uid, state, args):
         if settings.get(k) is not None:
             live[k] = settings[k]
     if settings.get("note"):
-        live["review_note"] = " ".join(filter(None, [current.get("review_note"), settings["note"]]))[-1500:]
+        live["review_note"] = str(settings["note"]).strip()[:1500]  # replaces the old note
     if len(live) > 1:
         live_api("PUT", f"/admin/search/users/{uid}/overrides", json=live)
         done.append("live search updated")

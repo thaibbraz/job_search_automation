@@ -189,11 +189,60 @@ def send(phone, state, text):
     del sent[:-80]
     state.setdefault("transcript", []).append({"at": now().isoformat(), "from": "agent", "text": text, "ok": ok,
                                                **({"error": why} if why else {})})
+    if ok:
+        _remember_list(state, text)
     save_state(phone, state)
     if not ok:
         log(f"send to …{phone[-4:]} failed: {why}")
         _send_failed_alert(phone, why)
     return ok
+
+
+_ITEM_RE = re.compile(r"(?m)^\s*\*?(\d{1,2})[.)]\*?\s+")
+_URL_RE = re.compile(r"https?://[^\s)>\]*]+")
+
+
+def _remember_list(state, text):
+    """A numbered job list we just sent becomes what their numbers mean ("no 1 2" = this list)."""
+    starts = list(_ITEM_RE.finditer(text or ""))
+    if not starts:
+        return
+    first = int(starts[0].group(1))
+    prev = list(state.get("shown_jobs") or [])
+    if first == 1 and len(starts) < 2:
+        return
+    if first != 1 and first != len(prev) + 1:  # only "1, 2, 3..." or a list that goes on from the last one
+        return
+    items = [text[m.start():(starts[i + 1].start() if i + 1 < len(starts) else len(text))] for i, m in enumerate(starts)]
+    jobs = None
+    urls = []
+    for item in items:
+        u = _URL_RE.search(item)
+        if u:
+            urls.append(u.group(0).rstrip(".,"))
+            continue
+        if jobs is None:  # no link in this item: match it by company among their jobs
+            try:
+                jobs = _their_jobs(state.get("uid")) if state.get("uid") else []
+            except Exception:
+                jobs = []
+        low = item.lower()
+        hits = {j["job_url"] for j in jobs if (j.get("company") or "").strip() and
+                re.search(r"\b" + re.escape(j["company"].strip().lower()) + r"\b", low)}
+        if len(hits) != 1:
+            return  # can't tell which job this is: keep the old list rather than a wrong one
+        urls.append(hits.pop())
+    state["shown_jobs"] = urls if first == 1 else prev + urls
+    state["shown_jobs_at"] = now().isoformat()
+
+
+def _sent_urls(state):
+    """Every job link we (or the team) already sent them in this chat, plus the ones we told them about."""
+    seen = set(state.get("told_jobs") or [])
+    for t in state.get("transcript") or []:
+        if t.get("from") in ("agent", "team"):
+            seen.update(u.rstrip(".,") for u in _URL_RE.findall(t.get("text") or ""))
+    return seen
 
 
 _SEND_ALERT = {"at": 0.0}
@@ -268,7 +317,9 @@ CHANGES_SCHEMA = {
         "industries_rank_only": {"type": "boolean", "description": "Their industries only rank jobs instead of ruling others out"},
         "remote_ok_countries": {"type": "array", "items": {"type": "string"},
                                 "description": "ISO country codes a remote job may be based in, e.g. ['ES','PT','FR','DE']"},
-        "note": {"type": "string", "description": "Guidance for the AI review, e.g. 'Spanish-speaking roles are fine, they speak Spanish'"},
+        "note": {"type": "string", "description": "Their WHOLE note for the AI review - it REPLACES the old one. Start from "
+                 "the current note (get_status: agreed_search_settings.review_note), keep what still holds, rewrite or drop "
+                 "what they changed, no repeats, under 1200 characters. E.g. 'Spanish-speaking roles are fine, they speak Spanish'"},
     },
     "required": [],
 }
@@ -317,7 +368,7 @@ TOOLS = [
     },
     {
         "name": "get_jobs",
-        "description": "Their jobs in Jobbyo, newest first, each with a number, title, company, place, match score, why it "
+        "description": "Their jobs in Jobbyo, newest first, each with title, company, place, match score, why it "
                        "matches, a short summary, link and status. which: 'waiting' = new matches waiting for their yes or no "
                        "(default), 'today' = added today, 'applications' = jobs they approved with where each application is "
                        "(applying, applied, with the team, closed), 'all'. Use this whenever they ask about their jobs, "
@@ -405,8 +456,9 @@ What you do:
 - Learn from their reactions. "too junior", "no agencies", "I speak Spanish" -> a note in the next change.
 - When they tell you something lasting about themselves (languages, what they won't do, constraints), save it with remember.
 - A message starting "(From the Jobbyo team, not from the client" is an instruction from your team: do it, and write to the client normally, without mentioning the instruction.
-- Their matches and applications: get_jobs shows them (title, company, why it matches, status). Share them as a numbered list; \
-job_details when they ask about one. They can approve or skip right here: "yes 1 3", "skip 2, too junior" -> decide_jobs, then confirm \
+- Their matches and applications: get_jobs shows them (title, company, why it matches, status). Share them as a numbered list, 1, 2, 3, \
+with each job's link - their numbers always mean the LAST numbered list you sent, so never renumber or reorder it in your head. \
+Don't resend jobs they already got as if new. job_details when they ask about one. They can approve or skip right here: "yes 1 3", "skip 2, too junior" -> decide_jobs, then confirm \
 in one line what you approved (Jobbyo applies now) and skipped. Approving starts a real application, so only what they clearly said.
 - Add jobs from a test search to their list (add_jobs) only when they ask for those jobs. They can also approve in the app ({APP_URL}).
 - A job link they found themselves and want Jobbyo to apply to -> add_job_link (apply=true when they asked to apply). \
@@ -604,8 +656,7 @@ def tool_save_changes(uid, state, args):
     if changes.get("remote_ok_countries"):
         over["remote_ok_countries"] = changes["remote_ok_countries"]
     if changes.get("note"):
-        current = search_api("GET", f"/admin/search/users/{uid}/overrides", live=True).get("overrides") or {}
-        over["review_note"] = " ".join(filter(None, [current.get("review_note"), changes["note"]]))[-1500:]
+        over["review_note"] = str(changes["note"]).strip()[:1500]  # replaces the old note (the agent rewrites it whole)
     if over:
         over["who"] = "whatsapp-agent"
         search_api("PUT", f"/admin/search/users/{uid}/overrides", live=True, json=over)
@@ -827,16 +878,22 @@ def tool_get_jobs(uid, state, args):
     elif which == "applications":
         jobs = [j for j in jobs if (j.get("status") or "") not in AWAITING | {"rejected"}]
     apps = _applications(uid) if which != "waiting" else {}
+    sent = _sent_urls(state)
+    if which == "waiting":  # the ones they haven't seen yet first (stable: newest first inside each group)
+        jobs = sorted(jobs, key=lambda j: j["job_url"] in sent)
     total = len(jobs)
     out = []
-    for n, j in enumerate(jobs[:limit], 1):
-        out.append({"n": n, "title": j.get("title"), "company": j.get("company"), "place": j.get("location"),
+    for j in jobs[:limit]:
+        out.append({"title": j.get("title"), "company": j.get("company"), "place": j.get("location"),
                     "match_score": j.get("grade"), "why_it_matches": (j.get("reason") or "")[:140],
                     "added": str(j.get("addedAt") or "")[:10], "status": _status(j, apps.get(j["job_url"])),
-                    "job_url": j["job_url"]})
-    state["shown_jobs"] = [o["job_url"] for o in out]
-    save_state(state["phone"], state)
-    return {"which": which, "total": total, "showing": len(out), "jobs": out, "app": APP_URL}
+                    "already_sent_to_them": j["job_url"] in sent, "job_url": j["job_url"]})
+    new = sum(1 for j in jobs if j["job_url"] not in sent)
+    return {"which": which, "total": total, "not_sent_to_them_yet": new if which == "waiting" else None,
+            "showing": len(out), "jobs": out, "app": APP_URL,
+            "how_to_list": "Their numbers are only the numbered list you send them now: number it 1, 2, 3 with each "
+                           "job's link. Lead with jobs not sent to them yet. Jobs already_sent_to_them aren't new - don't "
+                           "resend a list they already got; say 'N from before are still waiting' unless they ask for them."}
 
 
 def tool_job_details(uid, state, args):
@@ -918,7 +975,29 @@ def tool_compare_job(uid, state, args):
                              "min_salary": prefs.get("minimumAcceptableSalary"), "currency": prefs.get("salaryCurrency")}}
 
 
+def _numbers_check(state, args):
+    """'no 1 2 3 4' must mean the last numbered list we sent them - not some other order."""
+    shown = state.get("shown_jobs") or []
+    said = str(args.get("user_said") or "")
+    if not shown or "http" in said:
+        return None
+    nums = [int(n) for n in re.findall(r"(?<![\d$€£.,k])\b(\d{1,2})\b(?![\d.,]?\d|\s*(?:k|%|years?|yrs?|days?|h)\b)", said, re.I)]
+    nums = [n for n in nums if 1 <= n <= len(shown)]
+    if not nums:
+        return None
+    expected = {shown[n - 1] for n in nums}
+    given = set(args.get("approve") or []) | set(args.get("skip") or [])
+    if given <= expected:
+        return None
+    return {"error": "Nothing changed. Their numbers refer to the last numbered list you sent them: "
+                     + "; ".join(f"{n} = {shown[n - 1]}" for n in sorted(set(nums)))
+                     + ". Use exactly those jobs. If they meant another list, ask them which jobs (by company)."}
+
+
 def tool_decide_jobs(uid, state, args):
+    bad = _numbers_check(state, args)
+    if bad:
+        return bad
     mine = {j["job_url"]: j for j in _their_jobs(uid)}
     done = {"approved": [], "skipped": [], "not_changed": []}
     for key, status in (("approve", "needs_review"), ("skip", "rejected")):
@@ -999,6 +1078,10 @@ def run_turn(phone, uid, state, text):
         content.append({"type": "text", "text": "(Context for you, not from them - what we know about this person: "
                         + "; ".join(n["text"] for n in state["notes"]) + ")"})
         state["notes_seen"] = state.get("notes_version")
+    shown = state.get("shown_jobs") or []
+    if shown and re.search(r"(?<![\d$€£.,])\b\d{1,2}\b", text or "") and "http" not in (text or ""):
+        content.append({"type": "text", "text": "(Context for you, not from them - if their numbers mean jobs, they mean "
+                        "the last numbered list you sent: " + "; ".join(f"{n} = {u}" for n, u in enumerate(shown, 1)) + ")"})
     messages.append({"role": "user", "content": content})
     pro = _PRO is not None and _PRO.is_pro(phone)  # the personal-agent layer (wa_pro.py), only for its numbers
     system, tools = (SYSTEM + _PRO.PRO_PROMPT, [t for t in TOOLS if t["name"] != "save_changes"] + _PRO.PRO_TOOLS) \
