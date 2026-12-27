@@ -1369,6 +1369,13 @@ def _send_new_jobs(uid, urls=None, morning=False):
         if state.get("paused") or state.get("paused_hard"):
             log(f"…{phone[-4:]} new jobs not sent: a person has the chat")
             return
+        if morning and not urls and _PRO is not None and _PRO.is_pro(phone) and allowed(state):
+            try:  # search paused (10+ waiting): the comeback steps instead of everything else (wa_pro)
+                if _PRO.comeback_morning(phone, uid, state):
+                    return
+            except Exception as e:
+                log(f"…{phone[-4:]} comeback failed: {e}")
+            state = load_state(phone)
         if _PRO is not None and _PRO.is_pro(phone):  # quiet 3+ days: no daily lists (wa_pro: weekly / win-back)
             try:
                 plan = _PRO.quiet_plan(state, _PRO.applied_7d(_their_jobs(uid)))
@@ -1774,7 +1781,12 @@ def admin_app():
             saved.setdefault(p, {"uid": uid, "on": True, "fixed": True})
         winback = []  # quiet everywhere: the CRM turns these into tasks for the CS manager
         for phone, uid in USERS.refresh().items():
-            q = _quiet(load_state(phone), uid)
+            st = load_state(phone)
+            q = _quiet(st, uid)
+            cb = st.get("comeback") or {}
+            if cb.get("person_at"):  # search paused 7+ days: same task for the CS manager
+                q = {"group": 2, "day": 7, "quiet_days": q["quiet_days"] if q else 0, "done": cb.get("done") or [],
+                     "person_at": cb["person_at"], "paused_search": True}
             if q and q["group"] == 2:
                 winback.append({"uid": uid, "phone": phone, "name": (saved.get(phone) or {}).get("name") or "",
                                 **q, **{k: v for k, v in _job_counts(uid).items() if k in ("waiting", "applied_7d")}})

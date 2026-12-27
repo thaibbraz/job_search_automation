@@ -833,6 +833,167 @@ def winback(phone, uid, state, plan, local, dry=False):
     return {"moment": f"winback-{step}", "plan": plan, "messages": sent}
 
 
+# ── comeback: their search is paused (10+ jobs waiting 48h+, approval_hold.py) ──
+# Like a gym coach: one small goal a day until they're back. Any yes or skip lifts the
+# pause (the next night's search runs again), so the goal is always "go through these".
+#   day 1  paused: the goal + their 5 best waiting jobs
+#   day 2  still paused: 5 more ("any yes or skip and it's back on tomorrow")
+#   day 4  what's off? (offer to fix the search - change_search when they answer)
+#   day 7  a person: Slack to the CS manager (+ a CRM task via /users)
+#   day 10, then weekly: their 3 best ("reply yes and I'll apply to all 3")
+# The moment they act (app or WhatsApp): "You're back 💪". The morning message runs the
+# steps; the 10:00 pro moments stay quiet while they're paused (only real news goes out).
+COMEBACK_STEPS = ((1, "goal"), (2, "more"), (4, "why"), (7, "person"), (10, "top3"))
+
+
+def held_jobs(uid):
+    """Their jobs waiting 48h+ if the rule has paused their search, else [] (team overrides: [])."""
+    waiting = [j for j in w._their_jobs(uid) if (j.get("status") or "") in w.AWAITING]
+    return w._on_hold(waiting, uid)
+
+
+def _cb_day(cb):
+    start = _ts(cb.get("start"))
+    return (w.now().date() - start.date()).days + 1 if start else 1  # calendar days: day 1 = the day it started
+
+
+def _cb_step(cb):
+    day, done = _cb_day(cb), cb.get("done") or []
+    for d, name in COMEBACK_STEPS:
+        if name not in done:
+            return name if day >= d else None
+    last = _ts(cb.get("weekly_at"))
+    if day >= 17 and (not last or w.now() - last >= timedelta(days=7)):
+        return "weekly"
+    return None
+
+
+def _cb_list(phone, state, head, jobs, tail, context):
+    lines = [head] + [f"{n}. {tier_label(j)} *{(j.get('title') or 'Job').strip()}*"
+                      + (f" - {j['company'].strip()}" if j.get("company") else "") + f"\n{j['job_url']}"
+                      for n, j in enumerate(jobs, 1)] + [tail]
+    text = "\n\n".join(lines)
+    state["shown_jobs"] = [j["job_url"] for j in jobs]
+    msgs = w._repair(state.setdefault("messages", []))
+    msgs.append({"role": "user", "content": "(From Jobbyo, not from the client: " + context + " You sent them this "
+                 "list; these are their numbers 1-%d, job_urls in order: %s)" % (len(jobs), json.dumps(state["shown_jobs"]))})
+    msgs.append({"role": "assistant", "content": text})
+    return text
+
+
+def comeback_morning(phone, uid, state):
+    """The morning message for someone whose search is paused. True = handled (no other
+    morning message today), False = not paused (the normal morning message goes)."""
+    old = held_jobs(uid)
+    if not old:
+        return False
+    cb = dict(state.get("comeback") or {})
+    today = w.now().date().isoformat()
+    if not cb.get("start"):
+        again = _ts(cb.get("ended")) and w.now() - _ts(cb.get("ended")) < timedelta(days=7)
+        cb = {"start": w.now().isoformat(), "done": [], "again": bool(again), "shown": []}
+    if cb.get("last_day") == today:
+        return True
+    step = _cb_step(cb)
+    if not step:
+        state["comeback"] = cb
+        w.save_state(phone, state)
+        return True
+    first = w._first_name(phone)
+    name = " " + first.capitalize() if first else ""
+    hi = "Good morning" if _local(state).hour < 12 else "Hi"
+    n = len(old)
+    shown = set(cb.get("shown") or [])
+    best = sorted(old, key=grade, reverse=True)
+    fresh = [j for j in best if j["job_url"] not in shown] or best
+    ctx = (f"their job search is paused: {n} jobs have waited 48h+ for their yes. Any approve or skip (here or in "
+           "the app) turns it back on for the next night's search.")
+    text = None
+    if step in ("goal", "more", "top3", "weekly"):
+        k = 3 if step in ("top3", "weekly") else 5
+        pick = fresh[:k]
+        if step == "goal":
+            head = (f"{hi}{name} 💪 " + ("Your job search is paused again" if cb.get("again") else
+                    "Your job search is paused") + f": {n} jobs are waiting for your yes. "
+                    "Today's goal: go through these 5 and your new matches start again tomorrow.")
+            tail = "Reply *yes 1 3* to apply and *skip 2* for the rest. Just one answer turns your search back on."
+        elif step == "more":
+            head = (f"{hi}{name} ⏸️ Your search is still paused ({n} jobs waiting). "
+                    "5 quick ones for today, and any yes or skip brings your new matches back tomorrow:")
+            tail = "Reply *yes 1 3* to apply, *skip 2*, or tell me what's not right."
+        else:
+            head = f"Hi{name} 👋 Your search is paused, so I picked your {len(pick)} best waiting jobs:"
+            tail = ("Reply *yes* and I'll apply to " + ("all 3" if len(pick) == 3 else "them")
+                    + ", and your new matches start again tomorrow.")
+        text = _cb_list(phone, state, head, pick, tail, ctx)
+        cb["shown"] = (list(shown) + [j["job_url"] for j in pick])[-100:]
+    elif step == "why":
+        text = (f"Hi{name}, your search has been paused for a few days with {n} jobs waiting. Are they not right for "
+                "you? Tell me what's off (role, place, salary, companies) and I'll fix your search today, so the next "
+                "ones fit better. Or reply *show my jobs* and we'll go through them together.")
+        msgs = w._repair(state.setdefault("messages", []))
+        msgs.append({"role": "user", "content": "(From Jobbyo, not from the client: " + ctx + " You asked what's off. "
+                     "If they say, offer the fix with change_search.)"})
+        msgs.append({"role": "assistant", "content": text})
+    elif step == "person":
+        _cb_call_the_team(phone, n, _cb_day(cb))
+        cb["person_at"] = w.now().isoformat()
+    cb["done"] = list(cb.get("done") or []) + [step]
+    cb["last_day"] = today
+    if step == "weekly":
+        cb["weekly_at"] = w.now().isoformat()
+    state["comeback"] = cb
+    state["phone"], state["uid"] = phone, uid
+    w.save_state(phone, state)
+    w.log(f"…{phone[-4:]} comeback {step} (day {_cb_day(cb)}, {n} waiting)")
+    if text and w.send(phone, state, text):
+        s = w.load_state(phone)
+        c = dict(s.get("pro_count") or {})
+        c[today] = c.get(today, 0) + 1
+        s["pro_count"] = c
+        w.save_state(phone, s)
+    return True
+
+
+def _cb_call_the_team(phone, n, day):
+    if not w.CS_SLACK:
+        return
+    try:
+        name = (json.loads((w.STATE_DIR / "users.json").read_text()).get(phone) or {}).get("name") or "A client"
+    except (OSError, ValueError):
+        name = "A client"
+    text = (f":pause_button: *Paused search:* {name} (+{phone}) has had their job search paused for {day} days "
+            f"({n} jobs waiting for their yes, nothing approved or skipped).\n*{CS_MANAGER}:* please write to them "
+            f"personally on WhatsApp (admin, WhatsApp page): help them go through their jobs, or offer a free 1:1 to "
+            f"reset their search: {PREP_CALL_URL}\nIt's in your CRM tasks too.")
+    threading.Thread(target=lambda: requests.post(w.CS_SLACK, json={"text": text}, timeout=10), daemon=True).start()
+
+
+def comeback_back(phone, uid, state, dry=False):
+    """Was paused, isn't any more: one 'you're back' message. True = sent (or would be)."""
+    cb = state.get("comeback") or {}
+    if not cb.get("start"):
+        return False
+    if held_jobs(uid):
+        return False
+    a = w.get_automation(uid)
+    by_team = ((a.get("approvalHold") or {}).get("mode") or "") in ("on", "off")
+    first = w._first_name(phone)
+    text = (f"Done 💪 Thanks{' ' + first.capitalize() if first else ''}! Your job search is back on, and new matches "
+            "start again tomorrow morning.")
+    if dry:
+        return [text]
+    s = w.load_state(phone)
+    s["comeback"] = {"ended": w.now().isoformat()}
+    w.save_state(phone, s)
+    if by_team or not cb.get("done"):  # the team changed it, or they never heard about it: no message
+        w.log(f"…{phone[-4:]} comeback over (no message: {'team' if by_team else 'never told'})")
+        return False
+    w.send(phone, s, text)
+    w.log(f"…{phone[-4:]} comeback over: back on")
+    return True
+
+
 def check(phone, force=None, dry=False):
     """One look at one person. force: 'daily' / 'friday' to run that moment now (tests)."""
     uid = w.USERS.get(phone)
@@ -845,7 +1006,17 @@ def check(phone, force=None, dry=False):
     sent_today = count.get(today, 0)
     if not force and (sent_today >= MAX_PER_DAY or not DAY_START <= local.hour < DAY_END):
         return {"skipped": "outside their daytime or daily limit"}
+    if not force:
+        try:
+            if comeback_back(phone, uid, state, dry=dry):
+                return {"moment": "comeback-back", "messages": comeback_back(phone, uid, state, dry=True) if dry else []}
+        except Exception as e:
+            w.log(f"comeback check for …{phone[-4:]} failed: {e}")
     sig, urgent, due, new_ids = signals(uid, state)
+    if not force and (state.get("comeback") or {}).get("start") and not (urgent or due):
+        if not dry and local.hour >= DAILY_CHECK_AT and state.get("pro_daily") != today:
+            _mark(phone, pro_daily=today)
+        return {"skipped": "search paused: the morning comeback message only", "signals": sig}
     plan = None
     if not force:
         try:
