@@ -636,21 +636,107 @@ def _hold_emailed_save(email):
     _HOLD_EMAILED.write_text(json.dumps(data))
 
 
-def send_hold_email(user_profile, waiting, override_email=None):
-    """You have N jobs waiting: approve or skip them and your new matches start again."""
+# Comeback steps (same as the WhatsApp bot, wa_pro.py): one small goal at a time.
+#   day 1 the goal + 5 best waiting, day 2 five more, day 4 what's off, day 7 a person
+#   (Slack to Customer Success), day 10 then weekly their 3 best. When they approve or
+#   skip anything (the hold lifts): one "you're back on" email. Calendar days, UTC.
+HOLD_STEPS = ((1, "goal"), (2, "more"), (4, "why"), (7, "person"), (10, "top3"))
+_HOLD_STEPS_FILE = RUN_LOGS_DIR / "hold_steps.json"
+CS_SLACK = os.getenv("SLACK_WEBHOOK_URL_CUSTOMER_SUCCESS", "")
+CS_MANAGER = os.getenv("WA_PRO_CS_MANAGER", "Nadia")
+PREP_CALL_URL = "https://calendar.app.google/MHV4UwbFx4NN3vhZ8"
+
+
+def _hold_steps_load():
+    try:
+        return json.loads(_HOLD_STEPS_FILE.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def _hold_steps_save(email, entry):
+    data = _hold_steps_load()
+    data[email.lower()] = entry
+    RUN_LOGS_DIR.mkdir(exist_ok=True)
+    _HOLD_STEPS_FILE.write_text(json.dumps(data, indent=1))
+
+
+def _hold_day(entry):
+    try:
+        return (date.today() - date.fromisoformat(entry["start"])).days + 1
+    except (KeyError, ValueError, TypeError):
+        return 1
+
+
+def _hold_next_step(entry):
+    day, done = _hold_day(entry), entry.get("done") or []
+    for d, step in HOLD_STEPS:
+        if step not in done:
+            return step if day >= d else None
+    last = entry.get("weekly_at")
+    if day >= 17 and (not last or (date.today() - date.fromisoformat(last)).days >= 7):
+        return "weekly"
+    return None
+
+
+def _hold_slack(name, email, n, day):
+    if not CS_SLACK:
+        return
+    text = (f":pause_button: *Paused search (email):* {name} ({email}) has had their job search paused for {day} days "
+            f"({n} jobs waiting for their yes, nothing approved or skipped).\n*{CS_MANAGER}:* please reach out personally: "
+            f"help them go through their jobs, or offer a free 1:1 to reset their search: {PREP_CALL_URL}")
+    try:
+        requests.post(CS_SLACK, json={"text": text}, timeout=10)
+    except Exception as e:
+        print(f"  CS Slack failed (non-fatal): {e}")
+
+
+def send_hold_email(user_profile, waiting, override_email=None, step="goal", picked=None, total=None):
+    """The comeback email for this step (HOLD_STEPS). waiting: their jobs waiting 48h+;
+    picked: the jobs to show (default the first 5); total: how many wait (default len(waiting))."""
     email = override_email or user_profile.get("email") or ""
     name = user_profile.get("displayName") or (user_profile.get("email") or "").split("@")[0]
     first_name = name.split()[0] if name else "there"
-    n = len(waiting)
+    n = total if total is not None else len(waiting)
+    show = list(picked) if picked is not None else list(waiting[:5])
 
     jobs_html = ""
-    for j in waiting[:5]:
+    for j in show:
         title, company = j.get("title", "") or "Job", j.get("company", "")
         url = j.get("job_url") or j.get("url") or ""
         title_link = (f'<a href="{url}" style="color:#3A56E2;text-decoration:underline;font-weight:700;">{title}</a>'
                       if url else f'<strong style="color:#3A56E2;">{title}</strong>')
         jobs_html += f'<p style="margin:0 0 14px 0;font-size:15px;color:#111827;line-height:1.7;">{title_link}{" at " + company if company else ""}</p>'
-    more = f'<p style="margin:0 0 20px 0;font-size:14px;color:#6b7280;">+{n - 5} more in the app.</p>' if n > 5 else ""
+    more = f'<p style="margin:0 0 20px 0;font-size:14px;color:#6b7280;">+{n - len(show)} more in the app.</p>' if n > len(show) else ""
+    P = '<p style="margin:0 0 16px 0;font-size:15px;line-height:1.7;">'
+    button = "Review &amp; Approve Jobs"
+    if step == "more":
+        subject = f"Your search is still paused, {first_name}: 5 quick ones for today"
+        intro = (f"{P}Your new matches are still paused: <strong>{n} jobs</strong> are waiting for your yes.</p>"
+                 f"{P}Here are 5 quick ones for today. Approve or skip <strong>any one</strong> of them and your new "
+                 "matches start again tomorrow.</p>")
+    elif step == "why":
+        subject = f"Are your jobs not right, {first_name}?"
+        intro = (f"{P}Your search has been paused for a few days, with <strong>{n} jobs</strong> waiting.</p>"
+                 f"{P}If they're not right for you, tell us what's off (role, place, salary, companies): just reply "
+                 "to this email and we'll fix your search today, so the next ones fit better.</p>"
+                 f"{P}Or go through them now: any yes or skip turns your search back on.</p>")
+        jobs_html, more, button = "", "", "Go Through My Jobs"
+    elif step in ("top3", "weekly"):
+        subject = f"Your {len(show)} best jobs are waiting, {first_name}"
+        intro = (f"{P}Your search is paused, so we picked your <strong>{len(show)} best</strong> waiting jobs.</p>"
+                 f"{P}Approve them and we'll apply, and your new matches start again tomorrow.</p>")
+    elif step == "back":
+        subject = f"You're back on, {first_name} 💪"
+        intro = (f"{P}Thanks for going through your jobs! Your job search is back on, and new matches start again "
+                 "tomorrow.</p>")
+        jobs_html, more, button = "", "", "Open Jobbyo"
+    else:  # goal
+        subject = f"Your job search is paused, {first_name}: today's goal"
+        intro = (f"{P}You have <strong>{n} jobs</strong> waiting for your approval, and we can only apply to the "
+                 "ones you say yes to, so we've paused your new matches.</p>"
+                 f"{P}<strong>Today's goal:</strong> go through these 5. Approve the ones you like and skip the rest, "
+                 "and your new matches start again tomorrow.</p>")
 
     html_content = f"""<!DOCTYPE html>
 <html>
@@ -660,13 +746,12 @@ def send_hold_email(user_profile, waiting, override_email=None):
 
     <p style="margin:0 0 6px 0;font-size:12px;font-weight:700;color:#3A56E2;text-transform:uppercase;letter-spacing:0.08em;font-family:Arial,sans-serif;">Jobbyo</p>
     <p style="margin:0 0 24px 0;font-size:15px;line-height:1.7;">Hi {first_name},</p>
-    <p style="margin:0 0 16px 0;font-size:15px;line-height:1.7;">You have <strong>{n} jobs</strong> waiting for your approval, and we can only apply to the ones you say yes to.</p>
-    <p style="margin:0 0 28px 0;font-size:15px;line-height:1.7;">So we've paused your new matches until you go through them. Approve the ones you like and skip the rest: it takes two minutes, and your new matches start again the next day.</p>
+    {intro}
     {jobs_html}
     {more}
     <div style="text-align:center;margin:28px 0 16px 0;">
       <a href="https://app.jobbyo.ai/auto-apply" style="display:inline-block;background:#3A56E2;color:#ffffff;text-decoration:none;padding:12px 32px;border-radius:6px;font-size:14px;font-family:Arial,sans-serif;font-weight:600;">
-        Review &amp; Approve Jobs
+        {button}
       </a>
     </div>
     <p style="margin:28px 0 0 0;font-size:15px;line-height:1.7;">Best,<br>Jobbyo</p>
@@ -678,7 +763,7 @@ def send_hold_email(user_profile, waiting, override_email=None):
     payload = {
         "sender": {"name": SENDER_NAME, "email": SENDER_EMAIL},
         "to": [{"email": email, "name": name}],
-        "subject": f"{n} jobs are waiting for your approval, {first_name}",
+        "subject": subject,
         "htmlContent": html_content,
     }
     try:
@@ -691,7 +776,7 @@ def send_hold_email(user_profile, waiting, override_email=None):
         if res.status_code >= 400:
             print(f"  Brevo error {res.status_code}: {res.text[:200]}")
             return False
-        print(f"  Hold email sent → {email}  ({n} waiting)")
+        print(f"  Hold email ({step}) sent → {email}  ({n} waiting)")
         return True
     except Exception as e:
         print(f"  Hold email failed for {email}: {e}")
@@ -801,12 +886,37 @@ def process_user(user, force=False):
             waiting = approval_hold.waiting_old(selected_jobs, datetime.now(timezone.utc).date())
             print(f"  {name} ({email}) — on hold: {hold['waiting']} jobs waiting for their approval")
             sent = False
-            if not email_pauses.is_paused(email) and (force or not _hold_emailed_recently(email)):
-                sent = send_hold_email(user_profile, waiting)
+            entry = _hold_steps_load().get(email.lower()) or {}
+            if not entry.get("start"):
+                entry = {"start": date.today().isoformat(), "done": [], "shown": []}
+            step = None if (entry.get("last") == date.today().isoformat() and not force) else _hold_next_step(entry)
+            if step and not email_pauses.is_paused(email):
+                if step == "person":
+                    _hold_slack(name, email, len(waiting), _hold_day(entry))
+                    sent = True
+                else:
+                    best = sorted(waiting, key=lambda j: int(j.get("grade") or 0), reverse=True)
+                    shown = set(entry.get("shown") or [])
+                    fresh = [j for j in best if (j.get("job_url") or j.get("url")) not in shown] or best
+                    picked = fresh[:3] if step in ("top3", "weekly") else fresh[:5]
+                    sent = send_hold_email(user_profile, waiting, step=step, picked=picked)
+                    if sent:
+                        entry["shown"] = (list(shown) + [j.get("job_url") or j.get("url") for j in picked])[-100:]
                 if sent:
+                    entry["done"] = list(entry.get("done") or []) + [step]
+                    entry["last"] = date.today().isoformat()
+                    if step == "weekly":
+                        entry["weekly_at"] = date.today().isoformat()
                     _hold_emailed_save(email)
+            _hold_steps_save(email, entry)
             return {"name": name, "email": email, "uid": uid, "held": True, "waiting": hold["waiting"],
                     "emailed": sent, "pending_count": 0, "rejected_today": 0}
+        entry = _hold_steps_load().get(email.lower()) or {}
+        if entry.get("start"):  # was paused, isn't now: "you're back on" (not if the team changed it)
+            if entry.get("done") and not hold.get("override") and not email_pauses.is_paused(email):
+                if send_hold_email(user_profile, [], step="back", picked=[], total=0):
+                    print(f"  {name} ({email}) — back on")
+            _hold_steps_save(email, {"ended": date.today().isoformat()})
 
     count = len(jobs_for_count)
     print(f"  {name} ({email})  mode={mode}  today={count}  emailable={len(jobs_for_email)}  rejected={rejected_today}  force={force}")
