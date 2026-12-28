@@ -10,6 +10,7 @@ JOBBYO_FREE_APPLICATIONS=1) saves their jobs approved; then this
 Only these people: everyone else without a plan is untouched.
 """
 
+import html
 import json
 import os
 from datetime import datetime, timedelta, timezone
@@ -31,14 +32,20 @@ def _load() -> dict:
         return {}
 
 
-def add(uid: str, email: str = "", name: str = "") -> None:
+def _save(people: dict) -> None:
+    FILE.parent.mkdir(parents=True, exist_ok=True)
+    FILE.write_text(json.dumps(people, indent=2))
+
+
+def add(uid: str, email: str = "", name: str = "", wanted: int = 0) -> None:
+    """wanted: how many we promised (10, or 50 for cancels): the "they're out" email goes at that number."""
     people = _load()
     person = people.get(uid) or {"since": datetime.now(timezone.utc).isoformat()}
     person.update({"uid": uid, "email": email or person.get("email", ""), "name": name or person.get("name", ""),
+                   "wanted": max(wanted, person.get("wanted") or 0) or 10,
                    "last_run": datetime.now(timezone.utc).isoformat()})
     people[uid] = person
-    FILE.parent.mkdir(parents=True, exist_ok=True)
-    FILE.write_text(json.dumps(people, indent=2))
+    _save(people)
 
 
 def listed() -> list[dict]:
@@ -87,3 +94,113 @@ def start(uid: str) -> dict:
             failed += 1
             print(f"[free_applications] couldn't start {job.get('job_url')} for {uid}: {e}")
     return {"started": started, "failed": failed, "approved": len(jobs)}
+
+
+# ---- "your applications are out" -------------------------------------------------
+
+BREVO_KEY = os.getenv("BREVO_API_KEY", "")
+SLACK_HOOK = os.getenv("SLACK_WEBHOOK_URL_CUSTOMER_SUCCESS", "")
+APP_URL = "https://app.jobbyo.ai"
+LATE_AFTER = timedelta(days=3)  # not all out by then: the team hears it, once
+
+
+def _slack(text: str) -> None:
+    print(f"[free_applications] {text}")
+    if SLACK_HOOK:
+        try:
+            requests.post(SLACK_HOOK, json={"text": text}, timeout=10)
+        except Exception as e:
+            print(f"[free_applications] Slack failed: {e}")
+
+
+def _when(value) -> datetime | None:
+    try:
+        d = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def applied_since(uid: str, since: datetime) -> list[dict]:
+    """Jobs in their list applied since they got the offer: by Auto-Apply or by the team."""
+    import send_jobbyo as sj
+    out = []
+    for job in sj.extract_selected_jobs(sj.get_user_automation(uid) or {}):
+        when = _when(job.get("appliedDate") or job.get("updatedAt") or "")
+        if str(job.get("status", "")).lower() == "applied" and when and when >= since:
+            out.append(job)
+    return out
+
+
+def _esc(text) -> str:
+    return html.escape(str(text or ""))
+
+
+def done_email(person: dict, jobs: list[dict], paid: bool) -> tuple[str, str]:
+    first = ((person.get("name") or person.get("email") or "").split() or ["there"])[0].title()
+    n = len(jobs)
+    rows = "".join(f"<li><b>{_esc(j.get('title'))}</b> at {_esc(j.get('company'))}</li>" for j in jobs)
+    keep_going = ("" if paid else
+                  f'<p>If you\'d like us to keep going, we can apply for you every day, with the same care, until you land your next role.</p>'
+                  f'<p><a href="{APP_URL}" style="display:inline-block;background:#1F1B16;color:#fff;padding:10px 18px;'
+                  f'border-radius:6px;text-decoration:none">Keep applying with Jobbyo</a></p>')
+    body = (f"<p>Hi {_esc(first)},</p>"
+            f"<p>Done: your {n} free applications are out. Here's where they went:</p><ul>{rows}</ul>"
+            f"<p>Each one went out with a resume and cover letter tailored to that job.</p>"
+            f"<p>Companies usually reply within 1 to 3 weeks. As soon as one does, we'll let you know.</p>"
+            f"{keep_going}<p>Rooting for you,<br>Thiago<br>CEO, Jobbyo</p>")
+    return f"{first}, your {n} applications are out", body
+
+
+def _send(to: str, name: str, subject: str, body: str) -> bool:
+    if not BREVO_KEY:
+        print("[free_applications] BREVO_API_KEY not set")
+        return False
+    r = requests.post("https://api.brevo.com/v3/smtp/email", timeout=20,
+                      headers={"accept": "application/json", "api-key": BREVO_KEY, "content-type": "application/json"},
+                      json={"sender": {"name": "Thiago from Jobbyo", "email": "hello@jobbyo.ai"},
+                            "to": [{"email": to, "name": name or to}], "subject": subject, "htmlContent": body})
+    if r.status_code >= 300:
+        print(f"[free_applications] Brevo {r.status_code}: {r.text[:200]}")
+    return r.status_code < 300
+
+
+def check(dry_run: bool = False) -> dict:
+    """Everyone still waiting: all out -> the email (once) and Slack; 3 days and
+    not there yet -> Slack for the team (once). dry_run: says what it would do."""
+    import send_jobbyo as sj
+    people, now = _load(), datetime.now(timezone.utc)
+    paid = {u.get("uid") for u in (sj.get_paid_users() or [])}
+    report = []
+    for uid, person in people.items():
+        if person.get("done_at"):
+            continue
+        since, wanted = _when(person.get("since")), person.get("wanted") or 10
+        if not since or not person.get("email"):
+            continue
+        try:
+            jobs = applied_since(uid, since)
+        except Exception as e:
+            report.append({"uid": uid, "error": str(e)})
+            continue
+        who = f"{person.get('name') or person['email']} <{person['email']}>"
+        if len(jobs) >= wanted:
+            subject, body = done_email(person, jobs, uid in paid)
+            if dry_run:
+                report.append({"uid": uid, "would_email": subject, "applied": len(jobs)})
+                continue
+            if _send(person["email"], person.get("name", ""), subject, body):
+                person["done_at"] = now.isoformat()
+                _slack(f"🎉 *Free applications done* – {who}: {len(jobs)} of {wanted} sent. They got the \"your applications are out\" email.")
+            report.append({"uid": uid, "emailed": bool(person.get("done_at")), "applied": len(jobs)})
+        elif now - since > LATE_AFTER and not person.get("late_at"):
+            if not dry_run:
+                person["late_at"] = now.isoformat()
+                _slack(f"⏰ *Free applications late* – {who}: only {len(jobs)} of {wanted} sent after 3 days. "
+                       f"*Nadia:* check Auto-Apply for stuck ones. *Galih:* add and send replacements until {wanted}.")
+            report.append({"uid": uid, "late": True, "applied": len(jobs)})
+        else:
+            report.append({"uid": uid, "applied": len(jobs), "wanted": wanted})
+    if not dry_run:
+        _save(people)
+    return {"checked": len(report), "people": report}
