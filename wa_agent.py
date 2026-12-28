@@ -1472,6 +1472,8 @@ def _on_hold(waiting, uid):
     automation = get_automation(uid)
     if ((automation.get("approvalHold") or {}).get("mode") or "") in ("on", "off"):
         return []  # the team's choice in the admin: unpaused, or paused by hand (no hold message)
+    if (automation.get("approvalHold") or {}).get("cancelledAt"):
+        return []  # they cancelled: the Cancelled emails talk to them, not the paused-search messages
     for j in automation.get("selectedJobs") or []:
         if any(str(j.get(k) or "")[:19] >= cutoff for k in ("approvedAt", "rejectedAt")):
             return []

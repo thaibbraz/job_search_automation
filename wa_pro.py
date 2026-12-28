@@ -977,7 +977,8 @@ def comeback_back(phone, uid, state, dry=False):
     if held_jobs(uid):
         return False
     a = w.get_automation(uid)
-    by_team = ((a.get("approvalHold") or {}).get("mode") or "") in ("on", "off")
+    by_team = ((a.get("approvalHold") or {}).get("mode") or "") in ("on", "off") \
+        or bool((a.get("approvalHold") or {}).get("cancelledAt"))  # cancelled: not "back on", just stop
     first = w._first_name(phone)
     text = (f"Done 💪 Thanks{' ' + first.capitalize() if first else ''}! Your job search is back on, and new matches "
             "start again tomorrow morning.")

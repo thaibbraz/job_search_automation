@@ -882,6 +882,13 @@ def process_user(user, force=False):
 
     if approval_hold.ENABLED:
         hold = approval_hold.check(automation, datetime.now(timezone.utc).date(), mode)
+        cancelled = bool((automation.get("approvalHold") or {}).get("cancelledAt"))  # set by the Cancelled sequence
+        if hold["held"] and hold.get("by") == "rule" and cancelled:
+            print(f"  {name} ({email}) — on hold, but they cancelled: no paused-search email (the Cancelled emails talk to them)")
+            if (_hold_steps_load().get(email.lower()) or {}).get("start"):
+                _hold_steps_save(email, {"ended": date.today().isoformat(), "why": "cancelled"})
+            return {"name": name, "email": email, "uid": uid, "held": True, "waiting": hold["waiting"],
+                    "emailed": False, "pending_count": 0, "rejected_today": 0}
         if hold["held"] and hold.get("by") == "rule":  # paused by hand in the admin: no hold email
             waiting = approval_hold.waiting_old(selected_jobs, datetime.now(timezone.utc).date())
             print(f"  {name} ({email}) — on hold: {hold['waiting']} jobs waiting for their approval")
@@ -913,7 +920,7 @@ def process_user(user, force=False):
                     "emailed": sent, "pending_count": 0, "rejected_today": 0}
         entry = _hold_steps_load().get(email.lower()) or {}
         if entry.get("start"):  # was paused, isn't now: "you're back on" (not if the team changed it)
-            if entry.get("done") and not hold.get("override") and not email_pauses.is_paused(email):
+            if entry.get("done") and not hold.get("override") and not cancelled and not email_pauses.is_paused(email):
                 if send_hold_email(user_profile, [], step="back", picked=[], total=0):
                     print(f"  {name} ({email}) — back on")
             _hold_steps_save(email, {"ended": date.today().isoformat()})
