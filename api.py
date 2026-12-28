@@ -2165,6 +2165,7 @@ class SearchRunRequest(BaseModel):
     remote_ok_countries: list[str] = []  # ISO codes a remote job may be based in (e.g. EU for a BCN candidate)
     industries_rank_only: bool = False   # their industries rank jobs instead of ruling them out
     review_note: Optional[str] = None    # extra guidance for the AI review, e.g. "Spanish-speaking roles are fine"
+    free_applications: bool = False      # one person without a plan: save their jobs anyway, approved (sequences' thank-you)
 
 
 @app.get("/admin/search/settings")
@@ -2227,9 +2228,54 @@ async def admin_search_run(req: SearchRunRequest, background_tasks: BackgroundTa
         return {"accepted": True, "message": f"Search started for all users ({used})."}
     if not req.uid and not req.email:
         raise HTTPException(status_code=422, detail="Provide uid or email.")
+    if req.free_applications:
+        if not req.uid:
+            raise HTTPException(status_code=422, detail="Free applications need a uid.")
+        env["JOBBYO_FREE_APPLICATIONS"] = "1"
+        background_tasks.add_task(_free_applications_run, req.uid, req.count or 10, env)
+        return {"accepted": True, "message": f"Free applications search started for {req.uid} ({used} · free applications)."}
     args, label = (["--uid", req.uid], f"run:user:{req.uid}") if req.uid else (["--email", req.email], f"run:user:{req.email}")
     background_tasks.add_task(_single_run, "send_jobbyo.py", args, label, env)
     return {"accepted": True, "message": f"Search started for {req.uid or req.email} ({used})."}
+
+
+SLACK_WEBHOOK_URL_CUSTOMER_SUCCESS = os.getenv("SLACK_WEBHOOK_URL_CUSTOMER_SUCCESS", "")
+
+
+async def _free_applications_run(uid: str, wanted: int, env: dict):
+    """Free applications (sequences' form thank-you): their search saves approved jobs,
+    then those start in Auto-Apply on their own and the team hears how it went."""
+    import free_applications
+    import send_jobbyo
+    label = f"run:free:{uid}"
+    try:
+        await _run_subprocess([PYTHON, "send_jobbyo.py", "--uid", uid], label, env=env)
+        profile = await asyncio.to_thread(send_jobbyo.get_user_profile, uid) or {}
+        who, email = profile.get("displayName") or profile.get("email") or uid, profile.get("email") or ""
+        await asyncio.to_thread(free_applications.add, uid, email, who)
+        res = await asyncio.to_thread(free_applications.start, uid)
+        print(f"[{label}] {res}")
+        n = res.get("started", 0)
+        text = (f"🎁 *Free applications* – {who} <{email}>: {res.get('approved', 0)} jobs found, *{n} started in Auto-Apply* on their own."
+                + (f"\n⚠️ {res['failed']} couldn't start: *Nadia*, press Start on those in Auto-Apply." if res.get("failed") else "")
+                + (f"\n⚠️ {res['error']}" if res.get("error") else "")
+                + (f"\n👉 *Galih:* only {res.get('approved', 0)} this round: add the missing ones (approved) and press Start."
+                   if res.get("approved", 0) < wanted else ""))
+    except Exception as exc:
+        text = f"⚠️ *Free applications* – {uid}: something failed ({exc}). *Galih:* please check their list and Auto-Apply."
+        print(f"[{label}] Exception: {exc}")
+    if SLACK_WEBHOOK_URL_CUSTOMER_SUCCESS:
+        try:
+            requests.post(SLACK_WEBHOOK_URL_CUSTOMER_SUCCESS, json={"text": text}, timeout=10)
+        except Exception as exc:
+            print(f"[{label}] Slack failed: {exc}")
+
+
+@app.get("/admin/search/free-applications")
+async def admin_free_applications():
+    """People getting free applications (last 14 days): the Auto-Apply admin lists them."""
+    import free_applications
+    return {"users": free_applications.listed()}
 
 
 _COUNTRY_CODE = re.compile(r"^[A-Z]{2}$")

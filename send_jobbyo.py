@@ -149,6 +149,10 @@ TARGET_JOBS_PER_USER = env_int("JOBBYO_TARGET_JOBS", 10)
 # Admin "find N more" for one user (Job Search page): the target becomes what
 # they already have today plus N, whatever the daily target is.
 FIND_EXTRA_JOBS = env_int("JOBBYO_FIND_JOBS", 0)
+# Free applications (the thank-you for the sequences' feedback form): a run for
+# one person without a plan that still saves their jobs, as approved, for the
+# team to apply (auto-apply never starts unpaid people's jobs on its own).
+FREE_APPLICATIONS = os.getenv("JOBBYO_FREE_APPLICATIONS", "").strip().lower() in ("1", "true", "yes")
 _FIND_BASE = {}
 
 # The second overnight round only runs for users still below this count after
@@ -2561,6 +2565,8 @@ def get_automation_mode(automation):
 
 
 def status_for_automation_mode(automation):
+    if FREE_APPLICATIONS:
+        return AUTO_STATUS  # they said yes to us applying: ready for the team
     mode = get_automation_mode(automation)
     if mode == "auto":
         return AUTO_STATUS
@@ -8753,6 +8759,9 @@ def resolve_requested_user(uid=None, email=None):
         user.update({k: v for k, v in paid_match.items() if k not in user})
         user["_skip_save"] = False
         print(f"Targeted run: {user['email']} — paid, results will be saved.")
+    elif FREE_APPLICATIONS:
+        user["_assume_paid"] = True
+        print(f"Targeted run: {user['email']} — free applications, results will be saved (approved).")
     else:
         user["_skip_save"] = True
         print(f"Targeted run: {user['email']} — free, results will NOT be saved.")
