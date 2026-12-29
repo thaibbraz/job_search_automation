@@ -2280,6 +2280,14 @@ async def admin_free_applications_check(dry_run: bool = False):
     return await asyncio.to_thread(free_applications.check, dry_run)
 
 
+@app.post("/admin/laras/check")
+async def admin_laras_check(dry_run: bool = False):
+    """Every hour (jobbyo-laras-watch.timer): Laras pings Galih / Nadia in #auto-apply,
+    reminds at 3h, tells Thiago privately at 6h, and posts the day's report at 20:00 Brunei."""
+    import laras_watch
+    return await asyncio.to_thread(laras_watch.check, dry_run)
+
+
 @app.get("/admin/search/free-applications")
 async def admin_free_applications():
     """People getting free applications (last 14 days): the Auto-Apply admin lists them."""

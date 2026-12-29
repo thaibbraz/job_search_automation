@@ -1,0 +1,8 @@
+[Unit]
+Description=Jobbyo Laras watch — pings Galih / Nadia in #auto-apply, Thiago at 6h, end-of-day report
+After=jobbyo-search.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/opt/script_job_search/.env
+ExecStart=/bin/sh -c 'curl -sf --max-time 300 -X POST http://127.0.0.1:8010/admin/laras/check -H "X-Admin-Key: $JOBBYO_ADMIN_API_KEY" || echo "check failed (next tick retries)"'
