@@ -770,9 +770,9 @@ def _top3(phone, uid, dry):
 
 
 def _call_the_team(phone, uid, plan):
-    """Day 7: a person writes to them (the CRM shows a task for the CS manager from /users)."""
-    if not w.CS_SLACK:
-        return
+    """Day 7: used to ask the CS manager to write to them. Turned off (Thiago, Dec 29): no more
+    reach-out pings or CRM tasks for Nadia."""
+    return
     try:
         name = (json.loads((w.STATE_DIR / "users.json").read_text()).get(phone) or {}).get("name") or "A client"
     except (OSError, ValueError):
@@ -956,8 +956,7 @@ def comeback_morning(phone, uid, state):
 
 
 def _cb_call_the_team(phone, n, day):
-    if not w.CS_SLACK:
-        return
+    return  # turned off (Thiago, Dec 29): no more reach-out pings for Nadia
     try:
         name = (json.loads((w.STATE_DIR / "users.json").read_text()).get(phone) or {}).get("name") or "A client"
     except (OSError, ValueError):

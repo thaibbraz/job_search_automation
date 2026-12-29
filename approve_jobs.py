@@ -680,8 +680,7 @@ def _hold_next_step(entry):
 
 
 def _hold_slack(name, email, n, day):
-    if not CS_SLACK:
-        return
+    return  # turned off (Thiago, Dec 29): no more reach-out pings for Nadia
     text = (f":pause_button: *Paused search (email):* {name} ({email}) has had their job search paused for {day} days "
             f"({n} jobs waiting for their yes, nothing approved or skipped).\n*{CS_MANAGER}:* please reach out personally: "
             f"help them go through their jobs, or offer a free 1:1 to reset their search: {PREP_CALL_URL}")
